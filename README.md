@@ -67,15 +67,58 @@ A retenção das Idempotency-Keys usa 24 horas por padrão. O Compose aceita
 `IDEMPOTENCY_CLEANUP_BATCH_SIZE` e `IDEMPOTENCY_CLEANUP_INTERVAL_MS` para
 ajustar TTL, retomada de operações órfãs e limpeza em lotes.
 
+### Política de replay da Idempotency-Key
+
+| Resposta pública | Memorizada? | Comportamento posterior | Justificativa |
+|---|---:|---|---|
+| `200 succeeded` | Sim | mesmo status e body | desfecho definitivo |
+| `200 failed` | Sim | mesmo status, body e motivo | recusa definitiva daquela tentativa |
+| `202 processing` | Sim | mesmo `202`, sem chamar o provider | resposta pública original |
+| `409 request_in_progress` | Não | recalculado; inclui `Retry-After: 1` | estado transitório |
+| `409 session_already_paid` | Sim | mesmo conflito | sessão já concluída |
+| `409 payment_already_in_progress` | Sim | mesmo conflito | outra tentativa reservou a sessão |
+| `410 session_expired` | Sim | mesmo status e body | sessão não volta a ser pagável |
+| `422 idempotency_key_reuse` | Não | recalculado pela divergência de hash | a key não representa dois payloads |
+| `500` inesperado | Não | permite takeover depois da janela stale | erro não conclusivo |
+
+O hash usa serialização estável do payload. Respostas memorizadas ficam em
+JSONB e todas as respostas do domínio usam serialização canônica, tornando
+primeira resposta e replay idênticos byte a byte, inclusive após reinício da
+API. O TTL começa na conclusão; o cleaner remove expiradas em lotes e
+protege keys `in_flight`. Takeover stale só ocorre com o mesmo
+`request_hash`.
+
+### Ciclo da key no checkout
+
+| Situação | Reutiliza a key? | Cria nova key? |
+|---|---:|---:|
+| erro de rede sem desfecho conhecido | Sim | Não |
+| resposta/replay `202` | Sim | Não |
+| polling por `payment_id` | não precisa enviar key | Não |
+| refresh durante processamento | mantém referência e consulta o servidor | não dispara cobrança |
+| recusa final | Não na tentativa seguinte | Sim |
+| payload do cartão alterado | Não | Sim |
+| sessão expirada | Não | pagamento bloqueado |
+| sucesso | Não | estado terminal |
+
 ## 4. Como executar
 
 Pré-requisitos:
 
-- Node.js 20 ou superior;
-- Docker Desktop com engine Linux e Docker Compose.
+- Node.js 20.19+ ou 22.12+;
+- npm 10+;
+- Docker Desktop com engine Linux e Docker Compose v2;
+- portas locais livres: `3000`, `4000`, `4001` e `5432`.
 
-Se `docker` ainda não for reconhecido após a instalação do Docker Desktop,
+O fluxo funciona em Linux, macOS e Windows com containers Linux. Se
+`docker` não for reconhecido após a instalação do Docker Desktop,
 feche e reabra o terminal e confirme o ambiente com `docker version`.
+
+O Compose já possui valores locais funcionais. Para personalizar, copie
+`.env.example` para `.env` (`Copy-Item .env.example .env` no PowerShell).
+Isso é opcional para a demo. `PAGFLUX_WEBHOOK_SECRET` é somente um segredo
+local, deve coincidir com o seed e nunca deve ser reutilizado em produção.
+O `.env.example` documenta valores padrão, unidades e impacto.
 
 Após clonar o repositório:
 
@@ -92,6 +135,10 @@ npm run compose:up
 
 Esse script apenas agrega `docker compose up --build`.
 
+Na primeira criação do volume, o PostgreSQL executa `01-schema.sql` e
+`02-seed.sql`. A API também aplica o schema idempotente ao iniciar. A stack
+está pronta quando `docker compose ps` mostra banco e API como `healthy`.
+
 Serviços:
 
 | Componente | URL/porta |
@@ -101,8 +148,9 @@ Serviços:
 | Adquirente simulado | http://localhost:4001 |
 | PostgreSQL | `localhost:5432` |
 
-`GET /health` verifica o processo; `GET /ready` executa `SELECT 1` e é
-usado pelo healthcheck da API no Compose.
+`GET http://localhost:4000/health` confirma que o processo HTTP está vivo.
+`GET http://localhost:4000/ready` executa `SELECT 1` e confirma que API e
+PostgreSQL estão prontos; esse endpoint é o healthcheck do Compose.
 
 Para parar sem remover os containers:
 
@@ -115,6 +163,18 @@ Para remover a stack:
 ```bash
 npm run compose:down
 ```
+
+`docker compose down` preserva o volume do PostgreSQL. `docker compose
+down -v` também apaga os dados locais. Para simular um avaliador partindo
+do zero:
+
+```bash
+docker compose down -v
+docker compose build --no-cache
+docker compose up -d
+```
+
+Isso força o rebuild, recria o banco, aplica schema e executa o seed.
 
 ## 5. Testes e evidências
 
@@ -129,23 +189,44 @@ da API usam o PostgreSQL e o adquirente expostos pelo Compose em
 `localhost`; `DATABASE_URL` e `PROVIDER_URL` podem apontar para outro
 ambiente.
 
-Resultado de referência: **5 arquivos e 39 testes aprovados**. A estratégia,
+Resultado de referência: **6 arquivos e 45 testes aprovados** na suíte
+principal, além do E2E Playwright. A estratégia,
 matriz de concorrência e três mutações executadas estão em
 [docs/ESTRATEGIA-DE-TESTES.md](docs/ESTRATEGIA-DE-TESTES.md).
 
-Validações adicionais:
+Validações e gates:
 
 ```bash
+npm run build
+npm test
+npm run test:ui
+npm run test:e2e
 npm run stress
 npm run validate:cards
 npm run validate:embed
+npm run audit:runtime
+```
+
+- `test:ui`: prova os seis estados obrigatórios em React/jsdom;
+- `test:e2e`: usa Chromium real, iframe e SDK reais, valida a navegação da
+  janela pai, estado final e webhook;
+- `validate:cards`: prova os quatro contratos do mock;
+- `validate:embed`: prova proxy, SDK, CSP e assets;
+- `stress`: executa 50 concorrentes por cenário;
+- `audit:runtime`: exige zero vulnerabilidades runtime high/critical.
+
+Para executar uma suíte específica:
+
+```bash
+npm test --workspace packages/api -- tests/idempotency.test.ts
+npm test --workspace packages/checkout-web -- tests/postMessage.test.ts
 ```
 
 ### Scripts por pacote
 
 | Pacote | Scripts | Uso |
 |---|---|---|
-| raiz | `build`, `test`, `compose:up`, `compose:down` | comandos oficiais para avaliadores |
+| raiz | `build`, `test`, `test:ui`, `test:e2e`, `audit:runtime`, `compose:up`, `compose:down` | comandos oficiais para avaliadores |
 | `packages/api` | `build`, `test` | compilação TypeScript e suíte Vitest real |
 | `packages/checkout-web` | `build`, `test` | build Vite e testes do canal `postMessage`/SDK |
 | `packages/merchant-demo` | `start` | iniciado pelo Docker com `tsx` |
@@ -204,17 +285,44 @@ relevante para as poucas chamadas existentes.
 
 ### Proxy do checkout
 
-O proxy atende ao requisito de apresentar o checkout sob a origem do
-merchant, mas reduz deliberadamente o isolamento:
+O fluxo é `merchant → /pagflux-embed → proxy → checkout`. HTML, JavaScript,
+CSS, assets e API passam pelo proxy; o navegador percebe merchant e checkout
+como same-origin. O proxy remove headers hop-by-hop e `content-length`,
+repassa CSP, reescreve o domínio de cookies e mantém redirects manuais.
+
+O modelo atende ao requisito, mas reduz deliberadamente o isolamento:
 
 - o iframe se torna same-origin com a página da loja;
-- um merchant malicioso pode acessar ou alterar o DOM do checkout e ler
-  campos enquanto são digitados;
-- CSP `frame-ancestors` controla quem pode enquadrar a página, mas não
-  recupera o isolamento perdido pela topologia;
+- um merchant malicioso pode inspecionar ou alterar DOM/HTML, injetar
+  JavaScript, observar PAN, capturar eventos, alterar respostas, redirects,
+  recursos, headers e a própria CSP;
+- CSP reduz classes de ataque e `frame-ancestors` controla quem enquadra a
+  página, mas não cria uma fronteira de confiança contra a origem que
+  controla o proxy;
+- `X-Frame-Options` não é emitido porque não expressa allowlist moderna. Sob
+  o proxy, `frame-ancestors` protege principalmente contra terceiros, não
+  contra o próprio merchant;
 - um iframe cross-origin é mais seguro para dados sensíveis;
 - em produção, hosted fields e tokenização no domínio do provedor seriam a
   direção adequada para reduzir escopo PCI.
+
+Proteções implementadas: allowlist de origins, CSP `frame-ancestors`,
+`postMessage` sem `"*"`, validação de `origin`, `source`, canal, tipo e
+`success_url`, além do tratamento explícito dos headers no proxy. Elas não
+protegem contra um merchant deliberadamente malicioso que controla a origem.
+
+| Modelo | Isolamento | Customização | Cookies/tracking | Escopo PCI | Complexidade |
+|---|---|---|---|---|---|
+| Redirect hospedado | alto | baixa | first-party no gateway; jornada interrompida | menor para merchant | baixa no merchant |
+| Iframe cross-origin | alto | média/limitada | cookies de terceiros podem ser bloqueados | menor | média |
+| Proxy same-origin | baixo | alta | first-party e observável pelo merchant | maior | alta e risco transferido |
+| Hosted fields | campos sensíveis isolados | alta ao redor dos campos | depende do provedor | reduzido com tokenização | média/alta |
+| SDK/tokenização | token antes do backend merchant | alta | depende da implementação | reduzido, não automaticamente zero | alta |
+
+Gateways escolhem redirect ou iframe direto quando isolamento domina;
+hosted fields/SDK quando precisam equilibrar UX e isolamento. O proxy pode
+atender uma integração visual específica, mas transfere responsabilidade ao
+merchant e não é uma fronteira segura para dados sensíveis.
 
 Nenhum dado completo de cartão é persistido; apenas os quatro últimos
 dígitos ficam no pagamento.
@@ -236,15 +344,23 @@ idempotência.
 
 ### Limitações conhecidas
 
+- frontend propositalmente simples e E2E limitado ao fluxo feliz principal;
+- autenticação simplificada nos endpoints de demonstração;
 - endpoints `/internal/jobs/*` e estatísticas do mock não possuem
   autenticação porque são ferramentas de avaliação;
 - workers rodam no processo da API, sem isolamento operacional próprio;
+- filas usam PostgreSQL, sem broker ou dead-letter queue externa;
 - não há rate limiting, tracing distribuído ou painel de métricas;
 - o adquirente é um mock e não cobre todos os formatos de falha reais;
-- a validação automática do embed verifica HTML, SDK, CSP e assets; a
-  interação de navegador permanece no roteiro manual;
+- não há multi-moeda real, parcelamento ou antifraude;
+- o proxy same-origin não protege contra merchant deliberadamente malicioso;
+- não há hosted fields, tokenização ou domínio de pagamento isolado;
 - a solução demonstra invariantes, mas não é uma implementação certificada
   para processar dados de cartão em produção.
+
+Esses cortes mantêm o teste concentrado em consistência. Produção exigiria
+identidade/autorização, PCI DSS, gestão e rotação de segredos, tokenização,
+antifraude, observabilidade e isolamento operacional.
 
 ## 10. Com mais tempo
 
@@ -261,6 +377,7 @@ de tecnologias:
    escala ou deploy independentes;
 6. fila externa somente se throughput ou isolamento operacional superarem a
    simplicidade do outbox PostgreSQL;
-7. retenção de idempotência/outbox, ferramentas de replay e runbooks de
-   incidentes;
-8. testes de navegador e acessibilidade no pipeline.
+7. políticas comerciais de retenção, particionamento/arquivamento, dashboard
+   de outbox e ferramentas de replay;
+8. browser matrix, acessibilidade, testes de caos e carga prolongada;
+9. telemetria do cleaner, rotação de chaves e segredo por merchant.

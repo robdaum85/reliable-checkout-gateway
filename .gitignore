@@ -9,3 +9,5 @@ packages/api/public/
 pagflux-skeleton/
 pagflux-skeleton.zip
 CODEX-BRIEFING.md
+.playwright-artifacts/
+playwright-report/

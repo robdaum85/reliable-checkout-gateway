@@ -1,3 +1,4 @@
+// @vitest-environment node
 import fs from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { createChannel, resolveParentOrigin } from '../src/postMessage';
