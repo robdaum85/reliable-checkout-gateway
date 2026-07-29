@@ -32,7 +32,7 @@ PROVIDER_URL=http://localhost:4001 \
 npm test --workspace packages/api
 ```
 
-Resultado de referência em 29/07/2026: **4 arquivos e 27 testes aprovados**.
+Resultado de referência em 29/07/2026: **4 arquivos e 28 testes aprovados**.
 
 O estresse reproduzível usa 50 requisições por cenário:
 
