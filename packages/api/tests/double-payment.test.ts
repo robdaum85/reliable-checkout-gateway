@@ -22,6 +22,40 @@ afterAll(() => db.end());
  * ====================================================================
  */
 describe('Duplo pagamento na mesma sessão', () => {
+  it('o lock da sessão bloqueia uma segunda reserva antes do INSERT', async () => {
+    const sessionId = await seedSession();
+    const spy = spyProvider();
+    const lockGate = gate();
+    let secondSettled = false;
+
+    const first = createPayment(
+      db,
+      { merchantId: M, idempotencyKey: crypto.randomUUID(), body: payload(sessionId) },
+      { ...spy, onAfterSessionLock: lockGate.hold },
+    );
+    await lockGate.waitUntilReached();
+
+    const second = createPayment(
+      db,
+      {
+        merchantId: M,
+        idempotencyKey: crypto.randomUUID(),
+        body: payload(sessionId, CARDS.decline),
+      },
+      spy,
+    ).finally(() => {
+      secondSettled = true;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const settledWhileLocked = secondSettled;
+    lockGate.release();
+    expect((await first).status).toBe(200);
+    expect((await second).status).toBe(409);
+    expect(settledWhileLocked).toBe(false);
+    expect(spy.calls()).toBe(1);
+  });
+
   it('10 requisições concorrentes, keys diferentes → exatamente um succeeded', async () => {
     await repeat(20, async () => {
       await reset();
@@ -134,18 +168,33 @@ describe('Comportamento sob carga — pagamentos lentos simultâneos', () => {
     // enfileirada. O teste falha por TIMEOUT, não por asserção — que é
     // exatamente o sintoma que o desenho evita.
     const sessions = await Promise.all(Array.from({ length: 5 }, () => seedSession()));
+    const provider = spyProvider();
+    let charging = 0;
+    let allCharging!: () => void;
+    const allReachedProvider = new Promise<void>((resolve) => {
+      allCharging = resolve;
+    });
+    const observedProvider = {
+      ...provider,
+      charge: async (args: Parameters<typeof provider.charge>[0]) => {
+        charging += 1;
+        if (charging === sessions.length) allCharging();
+        return provider.charge(args);
+      },
+    };
 
     const slowPayments = Promise.all(
       sessions.map((s) =>
         createPayment(
           db, { merchantId: M, idempotencyKey: crypto.randomUUID(), body: payload(s, CARDS.slow) },
-          spyProvider(),
+          observedProvider,
         ),
       ),
     );
 
     // Enquanto os 5 estão parados no adquirente, uma leitura simples
     // precisa responder rápido.
+    await allReachedProvider;
     const started = Date.now();
     await db.query(`SELECT 1`);
     const other = await seedSession();

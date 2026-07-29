@@ -43,6 +43,7 @@ const ENDPOINT = 'POST /v1/payments';
  */
 export type PaymentDeps = {
   charge: typeof chargeProvider;
+  onAfterSessionLock?: () => Promise<void>;
   onAfterReserve?: () => Promise<void>;
 };
 
@@ -104,6 +105,7 @@ export async function createPayment(
       );
       const session = s.rows[0];
       if (!session) throw new HttpError(404, 'session_not_found', 'Sessão não encontrada.');
+      if (deps.onAfterSessionLock) await deps.onAfterSessionLock();
 
       // Expiração é avaliada NO MOMENTO DA RESERVA, dentro do lock, e o
       // veredito vale para toda a tentativa. Se a sessão vencer enquanto o
