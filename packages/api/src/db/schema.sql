@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS payments (
   updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- ADR-0001 — lock da sessão e constraints são defesas complementares.
 -- GARANTIA 1 — uma sessão nunca gera dois pagamentos bem-sucedidos.
 -- Índice único parcial: o banco simplesmente não aceita a segunda linha
 -- succeeded, mesmo que o lock de aplicação falhe.

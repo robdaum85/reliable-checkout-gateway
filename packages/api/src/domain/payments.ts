@@ -9,6 +9,7 @@ import { enqueueWebhook } from './outbox.js';
  * ====================================================================
  * O DESENHO EM UMA FRASE
  * Três transações curtas com a chamada de rede ENTRE elas — nunca dentro.
+ * Decisão e consequências: ADR-0002.
  *
  *   TX1  reserva  : lock da sessão + criação do pagamento 'processing'
  *   ---  I/O      : chamada ao adquirente (200ms a 10s) — sem lock, sem tx
