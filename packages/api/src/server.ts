@@ -47,6 +47,16 @@ app.register(fastifyStatic, {
 
 app.get('/health', async () => ({ ok: true }));
 
+app.get('/ready', async (req, reply) => {
+  try {
+    await db.query('SELECT 1');
+    return reply.send({ ok: true, checks: { postgres: 'up' } });
+  } catch (error) {
+    req.log.error({ error }, 'readiness check failed');
+    return reply.code(503).send({ ok: false, checks: { postgres: 'down' } });
+  }
+});
+
 app.post('/internal/jobs/reconcile', async (_req, reply) => {
   // Ferramenta de demo/avaliação: sem autenticação por design.
   const processed = await reconcileBatch(db, 10, 0);

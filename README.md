@@ -79,6 +79,9 @@ Serviços:
 | Adquirente simulado | http://localhost:4001 |
 | PostgreSQL | `localhost:5432` |
 
+`GET /health` verifica o processo; `GET /ready` executa `SELECT 1` e é
+usado pelo healthcheck da API no Compose.
+
 Para parar sem remover os containers:
 
 ```bash
@@ -194,6 +197,11 @@ dígitos ficam no pagamento.
 - outbox pendente, tentativas, entregas e eventos `dead`;
 - latência ponta a ponta entre pagamento e atualização do merchant;
 - utilização e espera do pool PostgreSQL.
+
+As requisições já são registradas pelo Pino do Fastify. O desfecho de
+pagamento acrescenta um evento estruturado com `payment_id`, `session_id`,
+`merchant_id`, estado e HTTP status, sem cartão, segredo ou chave de
+idempotência.
 
 ### Limitações conhecidas
 

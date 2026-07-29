@@ -45,6 +45,14 @@ export function registerPaymentRoutes(app: FastifyInstance, db: Pool) {
         exp: body.exp,
       },
     });
+    req.log.info({
+      event: 'payment_result',
+      payment_id: result.body.id ?? null,
+      session_id: body.session_id,
+      merchant_id: s.rows[0].merchant_id,
+      payment_status: result.body.status ?? result.body.error ?? 'unknown',
+      http_status: result.status,
+    }, 'payment processed');
     return reply.code(result.status).send(result.body);
   });
 
