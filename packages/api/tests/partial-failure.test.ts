@@ -46,6 +46,22 @@ describe('Cartão 0119 — adquirente responde 500 depois de aprovar', () => {
     expect(events[0].event_type).toBe('payment.succeeded');
   });
 
+  it('a ferramenta de demo força a reconciliação sem esperar 30 segundos', async () => {
+    const sessionId = await seedSession();
+    await createPayment(
+      db,
+      {
+        merchantId: M,
+        idempotencyKey: crypto.randomUUID(),
+        body: payload(sessionId, CARDS.failAfterApproval),
+      },
+      spyProvider(),
+    );
+
+    expect(await reconcileBatch(db, 10, 0)).toBe(1);
+    expect(await countPayments(sessionId, 'succeeded')).toBe(1);
+  });
+
   it('rodar a reconciliação duas vezes não duplica o evento', async () => {
     const sessionId = await seedSession();
     await createPayment(

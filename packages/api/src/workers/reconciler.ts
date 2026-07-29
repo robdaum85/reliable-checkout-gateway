@@ -17,7 +17,11 @@ import { enqueueWebhook } from '../domain/outbox.js';
 const STUCK_AFTER_SECONDS = Number(process.env.RECONCILE_AFTER_SECONDS ?? 30);
 const GIVE_UP_AFTER_SECONDS = Number(process.env.RECONCILE_GIVE_UP_SECONDS ?? 900);
 
-export async function reconcileBatch(db: Pool, batchSize = 10): Promise<number> {
+export async function reconcileBatch(
+  db: Pool,
+  batchSize = 10,
+  stuckAfterSeconds = STUCK_AFTER_SECONDS,
+): Promise<number> {
   const stuck = await db.query(
     `SELECT id, session_id, merchant_id, amount_cents, provider_reference, processing_since
        FROM payments
@@ -25,7 +29,7 @@ export async function reconcileBatch(db: Pool, batchSize = 10): Promise<number> 
         AND processing_since < now() - ($1 || ' seconds')::interval
       ORDER BY processing_since
       LIMIT $2`,
-    [STUCK_AFTER_SECONDS, batchSize],
+    [stuckAfterSeconds, batchSize],
   );
 
   for (const p of stuck.rows) {

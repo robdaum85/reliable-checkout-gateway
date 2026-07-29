@@ -42,14 +42,14 @@ app.get('/checkout/:sessionId', async (req, reply) => {
 
 app.register(fastifyStatic, {
   root: path.resolve('./public'), // build do checkout-web
-  prefix: '/checkout-assets/',
+  prefix: '/checkout/',
 });
 
 app.get('/health', async () => ({ ok: true }));
 
 app.post('/internal/jobs/reconcile', async (_req, reply) => {
   // Ferramenta de demo/avaliação: sem autenticação por design.
-  const processed = await reconcileBatch(db);
+  const processed = await reconcileBatch(db, 10, 0);
   return reply.send({ processed });
 });
 

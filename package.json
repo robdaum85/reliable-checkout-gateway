@@ -8,7 +8,9 @@
     "packages/mock-acquirer"
   ],
   "scripts": {
-    "stress": "node scripts/stress-concurrency.mjs"
+    "stress": "node scripts/stress-concurrency.mjs",
+    "validate:cards": "node scripts/validate-cards.mjs",
+    "validate:embed": "node scripts/validate-embed.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.1.2",
