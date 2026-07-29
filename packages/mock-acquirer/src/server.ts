@@ -14,18 +14,26 @@ type Charge = {
 };
 
 const charges = new Map<string, Charge>();
+let chargeRequests = 0;
+let createdCharges = 0;
+let replayedCharges = 0;
 const app = Fastify({ logger: false });
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const digits = (s: string) => s.replace(/\D/g, '');
 
 app.post('/mock/charges', async (req, reply) => {
+  chargeRequests += 1;
   const { reference, card_number } = req.body as any;
   const card = digits(card_number ?? '');
 
   // Idempotente por reference: retentativa não gera segunda cobrança.
   const existing = charges.get(reference);
-  if (existing) return reply.send(serialize(existing));
+  if (existing) {
+    replayedCharges += 1;
+    return reply.send(serialize(existing));
+  }
+  createdCharges += 1;
 
   const charge: Charge = {
     chargeId: `ch_${crypto.randomUUID()}`,
@@ -74,6 +82,15 @@ app.get('/mock/charges/by-reference/:reference', async (req, reply) => {
 });
 
 app.get('/health', async () => ({ ok: true }));
+
+// Observabilidade exclusiva do ambiente de teste/demo. Permite comprovar
+// quantas chamadas chegaram ao adquirente sem depender de logs da API.
+app.get('/internal/stats', async () => ({
+  charge_requests: chargeRequests,
+  created_charges: createdCharges,
+  replayed_charges: replayedCharges,
+  stored_charges: charges.size,
+}));
 
 function serialize(c: Charge) {
   return {

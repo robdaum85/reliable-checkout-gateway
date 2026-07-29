@@ -7,6 +7,9 @@
     "packages/merchant-demo",
     "packages/mock-acquirer"
   ],
+  "scripts": {
+    "stress": "node scripts/stress-concurrency.mjs"
+  },
   "devDependencies": {
     "@types/node": "^26.1.2",
     "@types/pg": "^8.20.0"
