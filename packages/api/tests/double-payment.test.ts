@@ -226,3 +226,56 @@ describe('Comportamento sob carga — pagamentos lentos simultâneos', () => {
     expect(await countPayments(sessionId, 'succeeded')).toBe(1);
   }, 30_000);
 });
+
+describe('Atomicidade do desfecho e da outbox', () => {
+  it('falha no INSERT da outbox reverte o estado final do pagamento', async () => {
+    const sessionId = await seedSession();
+    const key = crypto.randomUUID();
+
+    await db.query(`
+      CREATE OR REPLACE FUNCTION fail_pagflux_outbox_insert()
+      RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'forced outbox failure';
+      END;
+      $$;
+      CREATE TRIGGER fail_pagflux_outbox_insert
+      BEFORE INSERT ON webhook_outbox
+      FOR EACH ROW EXECUTE FUNCTION fail_pagflux_outbox_insert();
+    `);
+
+    try {
+      await expect(
+        createPayment(
+          db,
+          { merchantId: M, idempotencyKey: key, body: payload(sessionId) },
+          spyProvider(),
+        ),
+      ).rejects.toThrow('forced outbox failure');
+
+      const payment = await db.query(
+        `SELECT status FROM payments WHERE session_id=$1`,
+        [sessionId],
+      );
+      const session = await db.query(
+        `SELECT status FROM checkout_sessions WHERE id=$1`,
+        [sessionId],
+      );
+      const outbox = await db.query(
+        `SELECT count(*)::int AS n FROM webhook_outbox
+          WHERE payload->>'session_id'=$1`,
+        [sessionId],
+      );
+
+      // TX1 já existe; o que precisa ser atômico é o desfecho da TX2.
+      expect(payment.rows[0].status).toBe('processing');
+      expect(session.rows[0].status).toBe('open');
+      expect(outbox.rows[0].n).toBe(0);
+    } finally {
+      await db.query(`
+        DROP TRIGGER IF EXISTS fail_pagflux_outbox_insert ON webhook_outbox;
+        DROP FUNCTION IF EXISTS fail_pagflux_outbox_insert();
+      `);
+    }
+  });
+});

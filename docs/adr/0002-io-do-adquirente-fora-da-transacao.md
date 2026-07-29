@@ -40,6 +40,10 @@ Se o provider falhar de forma ambígua ou o processo morrer entre TX1 e
 TX2, o pagamento permanece `processing`; o reconciliador consulta o
 provider por uma referência determinística.
 
+No erro ambíguo, a API persiste e reproduz o `202 processing` original na
+Idempotency-Key. A reconciliação altera pagamento, sessão e outbox em uma
+nova transação atômica; o cliente acompanha o resultado por consulta.
+
 ## Alternativas descartadas
 
 - **Uma única transação envolvendo o provider:** seria mais linear, mas

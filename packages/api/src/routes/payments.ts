@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import { z } from 'zod';
 import { createPayment } from '../domain/payments.js';
+import { stableStringify } from '../domain/idempotency.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -53,7 +54,16 @@ export function registerPaymentRoutes(app: FastifyInstance, db: Pool) {
       payment_status: result.body.status ?? result.body.error ?? 'unknown',
       http_status: result.status,
     }, 'payment processed');
-    return reply.code(result.status).send(result.body);
+    if (result.status === 409 && result.body.error === 'request_in_progress') {
+      reply.header('retry-after', '1');
+    }
+    // Serialização canônica em toda resposta do domínio: a primeira chamada
+    // e o replay vindo de JSONB produzem os mesmos bytes, não apenas JSON
+    // estruturalmente equivalente.
+    return reply
+      .code(result.status)
+      .type('application/json')
+      .send(stableStringify(result.body));
   });
 
   app.get('/v1/payments/:id', async (req, reply) => {

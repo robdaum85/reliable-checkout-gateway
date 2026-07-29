@@ -9,7 +9,7 @@
   ],
   "scripts": {
     "build": "npm run build --workspace packages/checkout-web && npm run build --workspace packages/api",
-    "test": "npm test --workspace packages/api",
+    "test": "npm test --workspace packages/api && npm test --workspace packages/checkout-web",
     "compose:up": "docker compose up --build",
     "compose:down": "docker compose down",
     "stress": "node scripts/stress-concurrency.mjs",

@@ -6,6 +6,7 @@ import { registerSessionRoutes } from './routes/checkout-sessions.js';
 import { registerPaymentRoutes } from './routes/payments.js';
 import { startWebhookDispatcher, dispatchBatch } from './workers/webhook-dispatcher.js';
 import { startReconciler, reconcileBatch } from './workers/reconciler.js';
+import { startIdempotencyCleaner } from './workers/idempotency-cleaner.js';
 
 const db = await createPool();
 const app = Fastify({ logger: true });
@@ -71,5 +72,6 @@ app.post('/internal/jobs/webhooks', async (_req, reply) => {
 
 startWebhookDispatcher(db);
 startReconciler(db);
+startIdempotencyCleaner(db);
 
 app.listen({ port: 4000, host: '0.0.0.0' });

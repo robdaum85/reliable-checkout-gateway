@@ -16,10 +16,12 @@ falha do sistema, não como motivo para repetir até passar.
 |---|---|
 | Validação de entrada | Zod nos dois endpoints de escrita |
 | Idempotência | replay, conflito de payload, concorrência com a mesma chave e persistência |
+| Retenção idempotente | TTL lógico, takeover stale por hash e cleanup limitado por lote |
 | Concorrência | barreiras, portões e 20 repetições do cenário de dez requisições |
 | Banco | locks e índices parciais exercitados em PostgreSQL real |
 | Falha parcial | aprovação seguida de erro do provider e reconciliação posterior |
-| Webhook | outbox, deduplicação e eventos fora de ordem por `version` |
+| Webhook | rollback da outbox, deduplicação e eventos fora de ordem por `version` |
+| Embed | `origin`, `source`, channel, tipo e `targetOrigin` do `postMessage` |
 | Carga | provider lento, pool de conexões e health durante I/O |
 
 ## Execução normal
@@ -30,12 +32,12 @@ Com os containers ativos:
 npm test
 ```
 
-O agregador raiz chama a suíte de `packages/api`. Por padrão, o Vitest usa
-o PostgreSQL e o adquirente expostos pelo Compose em `localhost`; as
-variáveis `DATABASE_URL` e `PROVIDER_URL` permitem apontar para outro
-ambiente.
+O agregador raiz chama as suítes de `packages/api` e
+`packages/checkout-web`. Os testes da API usam o PostgreSQL e o adquirente
+expostos pelo Compose em `localhost`; as variáveis `DATABASE_URL` e
+`PROVIDER_URL` permitem apontar para outro ambiente.
 
-Resultado de referência em 29/07/2026: **4 arquivos e 28 testes aprovados**.
+Resultado de referência em 29/07/2026: **5 arquivos e 39 testes aprovados**.
 
 O estresse reproduzível usa 50 requisições por cenário:
 
@@ -74,7 +76,8 @@ O índice `payments_one_success_per_session` continuou ativo e impediu dois
 estados finais de sucesso, mas não evitou que mais de uma chamada chegasse
 ao provider. Essa diferença é o motivo de manter as duas constraints.
 
-Após restaurar as três mutações, a suíte completa voltou a **27/27 verde**.
+Após restaurar as três mutações, a suíte correspondente voltou a ficar
+integralmente verde.
 
 ## Critérios que o estresse comprovou
 
@@ -90,8 +93,8 @@ capacidade. O objetivo é validar invariantes sob contenção.
 
 ## Limitações da estratégia
 
-- Não há teste automatizado de navegador; o fluxo iframe/SDK é validado na
-  demonstração manual.
+- O contrato de `postMessage` é testado com janelas simuladas; a renderização
+  visual do iframe continua validada na demonstração manual.
 - O mock não simula todos os timeouts e formatos de erro de um adquirente
   real.
 - O teste de estresse local comprova corretude, não define capacidade para

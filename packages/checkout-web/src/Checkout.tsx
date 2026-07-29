@@ -64,7 +64,11 @@ export function Checkout({ sessionId }: { sessionId: string }) {
 
       const s = res.data;
       setSession(s);
-      channel.current = createChannel(resolveParentOrigin(s.embed_origins));
+      const requestedParentOrigin =
+        new URLSearchParams(window.location.search).get('parent_origin');
+      channel.current = createChannel(
+        resolveParentOrigin(s.embed_origins, requestedParentOrigin),
+      );
       channel.current.emit('checkout.loaded', { session_id: s.session_id, amount: s.amount });
 
       if (s.status === 'expired') return setUi({ name: 'expired' });

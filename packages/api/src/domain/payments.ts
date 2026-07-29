@@ -167,8 +167,9 @@ export async function createPayment(
         status: 202,
         body: { id: paymentId, status: 'processing', message: 'Pagamento em processamento.' },
       };
-      // 202 não é memorizado: o desfecho ainda não existe. Ver isReplayable().
-      await finishIdem(db, merchantId, idempotencyKey, { ...out, status: 500 }, paymentId);
+      // O 202 é a primeira resposta observada e também faz parte do contrato
+      // idempotente. O cliente consulta o desfecho em GET /v1/payments/:id.
+      await finishIdem(db, merchantId, idempotencyKey, out, paymentId);
       return out;
     }
     throw err;
@@ -197,9 +198,9 @@ export async function createPayment(
       );
     }
 
-    // Outbox na MESMA transação do estado. Se este COMMIT falhar, não há
-    // pagamento nem evento. Se der certo, o evento está durável e o worker
-    // vai entregá-lo — não existe estado onde um exista sem o outro.
+    // Outbox na MESMA transação do desfecho. Se este COMMIT falhar, o
+    // pagamento criado na TX1 permanece processing, sem estado final e sem
+    // evento. Se der certo, estado final e evento tornam-se duráveis juntos.
     const paymentVersion = Number(upd.rows[0]?.version ?? 1);
     await enqueueWebhook(tx, {
       merchantId,

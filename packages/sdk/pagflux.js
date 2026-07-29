@@ -18,9 +18,12 @@
       ? document.querySelector(options.container)
       : options.container;
 
-    // Rota do proxy: o iframe aponta para o domínio do próprio lojista.
+    // Rota do proxy: o iframe aponta para o domínio do próprio lojista. A
+    // origem do parent é enviada como candidata; o checkout só a aceita se
+    // ela também constar na allowlist retornada pela API.
     var embedBase = options.embedBase || '/pagflux-embed';
-    var src = embedBase + '/checkout/' + encodeURIComponent(options.sessionId);
+    var src = embedBase + '/checkout/' + encodeURIComponent(options.sessionId)
+      + '?parent_origin=' + encodeURIComponent(global.location.origin);
 
     var iframe = document.createElement('iframe');
     iframe.src = src;

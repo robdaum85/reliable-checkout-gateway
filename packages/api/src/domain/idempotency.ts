@@ -1,42 +1,33 @@
 import crypto from 'node:crypto';
 import type { PoolClient, Pool } from 'pg';
+import { withTransaction } from '../db/client.js';
 
 /**
- * Idempotência: padrão "insert-first".
- *
- * Não usamos SELECT-then-INSERT (clássica race). A própria PRIMARY KEY
- * decide quem é o dono da execução: quem consegue inserir a linha
- * `in_flight` executa; qualquer outro colide e cai no caminho de leitura.
- *
- * Estratégia para requisições SIMULTÂNEAS com a mesma key: 409 Conflict
- * imediato (fail fast), com header Retry-After. A alternativa — segurar a
- * conexão esperando a primeira terminar — foi descartada porque o cartão
- * 9995 demora 10s: prender um worker HTTP por 10s multiplicado por N
- * clientes que apertaram F5 é exatamente como se derruba a API.
- * Quem recebe 409 deve repetir com a MESMA key e vai receber o replay.
+ * Idempotência "insert-first": a PK decide qual requisição é dona da
+ * execução. Concorrentes com a mesma key recebem 409 enquanto a dona está
+ * em andamento e podem repetir depois para receber o replay persistido.
  */
-
 export const IDEMPOTENCY_TTL_HOURS = Number(process.env.IDEMPOTENCY_TTL_HOURS ?? 24);
-/** in_flight mais velho que isso = processo morreu no meio; pode ser assumido */
+/** in_flight mais velho que isso indica uma execução interrompida. */
 export const IDEMPOTENCY_STALE_SECONDS = Number(process.env.IDEMPOTENCY_STALE_SECONDS ?? 90);
 
 export type IdempotencyOutcome =
   | { kind: 'proceed'; key: string }
   | { kind: 'replay'; status: number; body: unknown }
-  | { kind: 'conflict' }          // 409 — mesma key ainda em execução
-  | { kind: 'payload_mismatch' }; // 422 — mesma key, payload diferente
+  | { kind: 'conflict' }
+  | { kind: 'payload_mismatch' };
 
 export function hashRequest(payload: unknown): string {
   return crypto.createHash('sha256').update(stableStringify(payload)).digest('hex');
 }
 
-/** JSON canônico: ordem das chaves não pode mudar o hash. */
-function stableStringify(value: unknown): string {
+/** JSON canônico: a ordem das propriedades não altera o hash. */
+export function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
   const keys = Object.keys(value as Record<string, unknown>).sort();
   return `{${keys
-    .map((k) => `${JSON.stringify(k)}:${stableStringify((value as any)[k])}`)
+    .map((key) => `${JSON.stringify(key)}:${stableStringify((value as any)[key])}`)
     .join(',')}}`;
 }
 
@@ -46,57 +37,63 @@ export async function claim(
 ): Promise<IdempotencyOutcome> {
   const { merchantId, endpoint, key, requestHash } = args;
 
-  // Transação curta e isolada: o marcador in_flight precisa ficar visível
-  // para as concorrentes ANTES de começarmos qualquer trabalho pesado.
-  const inserted = await db.query(
-    `INSERT INTO idempotency_keys
-       (merchant_id, endpoint, key, request_hash, state, locked_at, expires_at)
-     VALUES ($1, $2, $3, $4, 'in_flight', now(), now() + ($5 || ' hours')::interval)
-     ON CONFLICT (merchant_id, endpoint, key) DO UPDATE
-       -- retomada de órfã: só assume se a dona anterior morreu
-       SET locked_at = now()
-       WHERE idempotency_keys.state = 'in_flight'
-         AND idempotency_keys.locked_at < now() - ($6 || ' seconds')::interval
-     RETURNING key`,
-    [merchantId, endpoint, key, requestHash, IDEMPOTENCY_TTL_HOURS, IDEMPOTENCY_STALE_SECONDS],
-  );
+  // Expiração e novo claim formam uma única transação. Assim, duas chamadas
+  // não podem observar a mesma key expirada e ambas se tornarem donas.
+  return withTransaction(db, async (tx) => {
+    await tx.query(
+      `DELETE FROM idempotency_keys
+        WHERE merchant_id=$1 AND endpoint=$2 AND key=$3
+          AND expires_at <= now()
+          AND (
+            state='completed'
+            OR locked_at < now() - ($4 || ' seconds')::interval
+          )`,
+      [merchantId, endpoint, key, IDEMPOTENCY_STALE_SECONDS],
+    );
 
-  if ((inserted.rowCount ?? 0) > 0) return { kind: 'proceed', key };
+    const inserted = await tx.query(
+      `INSERT INTO idempotency_keys
+         (merchant_id, endpoint, key, request_hash, state, locked_at, expires_at)
+       VALUES ($1, $2, $3, $4, 'in_flight', now(), now() + ($5 || ' hours')::interval)
+       ON CONFLICT (merchant_id, endpoint, key) DO UPDATE
+         SET locked_at = now(),
+             expires_at = now() + ($5 || ' hours')::interval
+         WHERE idempotency_keys.state = 'in_flight'
+           AND idempotency_keys.request_hash = EXCLUDED.request_hash
+           AND idempotency_keys.locked_at < now() - ($6 || ' seconds')::interval
+       RETURNING key`,
+      [
+        merchantId,
+        endpoint,
+        key,
+        requestHash,
+        IDEMPOTENCY_TTL_HOURS,
+        IDEMPOTENCY_STALE_SECONDS,
+      ],
+    );
 
-  const existing = await db.query(
-    `SELECT request_hash, state, response_status, response_body
-       FROM idempotency_keys
-      WHERE merchant_id = $1 AND endpoint = $2 AND key = $3`,
-    [merchantId, endpoint, key],
-  );
+    if ((inserted.rowCount ?? 0) > 0) return { kind: 'proceed', key };
 
-  const row = existing.rows[0];
-  if (!row) return { kind: 'conflict' }; // corrida rara com o expirador; cliente repete
+    const existing = await tx.query(
+      `SELECT request_hash, state, response_status, response_body
+         FROM idempotency_keys
+        WHERE merchant_id=$1 AND endpoint=$2 AND key=$3`,
+      [merchantId, endpoint, key],
+    );
 
-  // Ordem importa: payload divergente é 422 mesmo que a original já tenha terminado.
-  if (row.request_hash !== requestHash) return { kind: 'payload_mismatch' };
-  if (row.state === 'completed') {
-    return { kind: 'replay', status: row.response_status, body: row.response_body };
-  }
-  return { kind: 'conflict' };
+    const row = existing.rows[0];
+    if (!row) return { kind: 'conflict' };
+    if (row.request_hash !== requestHash) return { kind: 'payload_mismatch' };
+    if (row.state === 'completed') {
+      return { kind: 'replay', status: row.response_status, body: row.response_body };
+    }
+    return { kind: 'conflict' };
+  });
 }
 
 /**
- * Quais respostas são memorizadas para replay?
- *
- * MEMORIZAR — respostas determinísticas, que representam um desfecho de
- * negócio já decidido e que repetir não mudaria:
- *   2xx  pagamento aprovado / recusado pelo emissor
- *   409  sessão já paga
- *   410  sessão expirada
- *   422  payload inválido, valor divergente
- *
- * NÃO MEMORIZAR — falhas transitórias, onde congelar a resposta
- * transformaria um soluço de infra em recusa permanente para o comprador:
- *   5xx  erro interno, provider indisponível
- *   408 / timeouts
- *   429  rate limit
- * Nesses casos a linha é APAGADA, liberando a mesma key para nova tentativa.
+ * Respostas determinísticas são persistidas. Falhas transitórias liberam a
+ * key para outra tentativa com a mesma intenção.
  */
 export function isReplayable(status: number): boolean {
   if (status >= 200 && status < 300) return true;
@@ -124,11 +121,42 @@ export async function finish(
     return;
   }
 
+  // A retenção começa no desfecho, não no início da chamada ao provider.
   await client.query(
     `UPDATE idempotency_keys
         SET state='completed', response_status=$4, response_body=$5,
-            payment_id=$6, completed_at=now()
+            payment_id=$6, completed_at=now(),
+            expires_at=now() + ($7 || ' hours')::interval
       WHERE merchant_id=$1 AND endpoint=$2 AND key=$3`,
-    [merchantId, endpoint, key, status, JSON.stringify(body), paymentId ?? null],
+    [
+      merchantId,
+      endpoint,
+      key,
+      status,
+      JSON.stringify(body),
+      paymentId ?? null,
+      IDEMPOTENCY_TTL_HOURS,
+    ],
   );
+}
+
+/** Remove keys vencidas em lotes curtos, sem bloquear outros cleaners. */
+export async function cleanupExpired(db: Pool, batchSize = 500): Promise<number> {
+  const removed = await db.query(
+    `DELETE FROM idempotency_keys
+      WHERE ctid IN (
+        SELECT ctid
+         FROM idempotency_keys
+         WHERE expires_at <= now()
+           AND (
+             state='completed'
+             OR locked_at < now() - ($2 || ' seconds')::interval
+           )
+         ORDER BY expires_at
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED
+      )`,
+    [batchSize, IDEMPOTENCY_STALE_SECONDS],
+  );
+  return removed.rowCount ?? 0;
 }

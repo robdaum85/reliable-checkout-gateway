@@ -62,6 +62,11 @@ As decisões completas estão em:
 - [ADR-0002 — I/O fora da transação](docs/adr/0002-io-do-adquirente-fora-da-transacao.md);
 - [ADR-0003 — idempotência insert-first](docs/adr/0003-idempotencia-insert-first.md).
 
+A retenção das Idempotency-Keys usa 24 horas por padrão. O Compose aceita
+`IDEMPOTENCY_TTL_HOURS`, `IDEMPOTENCY_STALE_SECONDS`,
+`IDEMPOTENCY_CLEANUP_BATCH_SIZE` e `IDEMPOTENCY_CLEANUP_INTERVAL_MS` para
+ajustar TTL, retomada de operações órfãs e limpeza em lotes.
+
 ## 4. Como executar
 
 Pré-requisitos:
@@ -119,11 +124,12 @@ Com a stack ativa, o comando oficial da suíte é:
 npm test
 ```
 
-Ele agrega a suíte real de `packages/api`. Por padrão, o Vitest usa o
-PostgreSQL e o adquirente expostos pelo Compose em `localhost`;
-`DATABASE_URL` e `PROVIDER_URL` podem apontar para outro ambiente.
+Ele agrega as suítes de `packages/api` e `packages/checkout-web`. Os testes
+da API usam o PostgreSQL e o adquirente expostos pelo Compose em
+`localhost`; `DATABASE_URL` e `PROVIDER_URL` podem apontar para outro
+ambiente.
 
-Resultado de referência: **4 arquivos e 28 testes aprovados**. A estratégia,
+Resultado de referência: **5 arquivos e 39 testes aprovados**. A estratégia,
 matriz de concorrência e três mutações executadas estão em
 [docs/ESTRATEGIA-DE-TESTES.md](docs/ESTRATEGIA-DE-TESTES.md).
 
@@ -141,7 +147,7 @@ npm run validate:embed
 |---|---|---|
 | raiz | `build`, `test`, `compose:up`, `compose:down` | comandos oficiais para avaliadores |
 | `packages/api` | `build`, `test` | compilação TypeScript e suíte Vitest real |
-| `packages/checkout-web` | `build` | Vite gera os arquivos servidos pela API |
+| `packages/checkout-web` | `build`, `test` | build Vite e testes do canal `postMessage`/SDK |
 | `packages/merchant-demo` | `start` | iniciado pelo Docker com `tsx` |
 | `packages/mock-acquirer` | `start` | iniciado pelo Docker com `tsx` |
 

@@ -13,14 +13,22 @@ afterAll(() => db.end());
 describe('Cartão 0119 — adquirente responde 500 depois de aprovar', () => {
   it('não declara falha; responde 202 e mantém o pagamento em processing', async () => {
     const sessionId = await seedSession();
-    const res = await createPayment(
-      db, { merchantId: M, idempotencyKey: crypto.randomUUID(), body: payload(sessionId, CARDS.failAfterApproval) },
-      spyProvider(),
+    const key = crypto.randomUUID();
+    const body = payload(sessionId, CARDS.failAfterApproval);
+    const spy = spyProvider();
+    const first = await createPayment(
+      db, { merchantId: M, idempotencyKey: key, body }, spy,
+    );
+    const replay = await createPayment(
+      db, { merchantId: M, idempotencyKey: key, body }, spy,
     );
 
     // O erro caro seria devolver 'failed' aqui: o cartão foi debitado.
-    expect(res.status).toBe(202);
-    expect((res.body as any).status).toBe('processing');
+    expect(first.status).toBe(202);
+    expect(replay.status).toBe(first.status);
+    expect(replay.body).toEqual(first.body);
+    expect((replay.body as any).status).toBe('processing');
+    expect(spy.calls()).toBe(1);
     expect(await countPayments(sessionId, 'processing')).toBe(1);
     expect(await outboxEvents(sessionId)).toHaveLength(0);
   });

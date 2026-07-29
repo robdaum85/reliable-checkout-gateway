@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach, afterAll } from 'vitest';
 import crypto from 'node:crypto';
+import Fastify from 'fastify';
 import { createPayment } from '../src/domain/payments.js';
+import { cleanupExpired, hashRequest } from '../src/domain/idempotency.js';
+import { registerPaymentRoutes } from '../src/routes/payments.js';
 import { db, reset, seedSession, payload, countPayments, CARDS } from './helpers/db.js';
 import { barrier, gate, repeat, tally } from './helpers/concurrency.js';
 import { spyProvider } from './helpers/spyProvider.js';
@@ -27,6 +30,34 @@ describe('Idempotência — mesma key, mesmo payload', () => {
     // que refizesse a cobrança e devolvesse resposta parecida passaria.
     expect(spy.calls()).toBe(1);
     expect(await countPayments(sessionId)).toBe(1);
+  });
+
+  it('reproduz status e body HTTP byte a byte', async () => {
+    const sessionId = await seedSession();
+    const key = crypto.randomUUID();
+    const app = Fastify();
+    registerPaymentRoutes(app, db);
+
+    try {
+      const request = {
+        method: 'POST' as const,
+        url: '/v1/payments',
+        headers: {
+          'content-type': 'application/json',
+          'idempotency-key': key,
+        },
+        payload: payload(sessionId),
+      };
+      const first = await app.inject(request);
+      const replay = await app.inject(request);
+
+      expect(replay.statusCode).toBe(first.statusCode);
+      expect(replay.body).toBe(first.body);
+      expect(replay.headers['content-type']).toBe(first.headers['content-type']);
+      expect(await countPayments(sessionId)).toBe(1);
+    } finally {
+      await app.close();
+    }
   });
 
   it('sobrevive a reinício do processo (a resposta está no banco, não em memória)', async () => {
@@ -124,6 +155,135 @@ describe('Idempotência — duas requisições SIMULTÂNEAS com a mesma key', ()
     const after = await createPayment(db, { merchantId: M, idempotencyKey: key, body: payload(sessionId) }, spy);
     expect(after.body).toEqual(original.body);
     expect(spy.calls()).toBe(1);
+  });
+});
+
+describe('Idempotência — takeover de execução stale', () => {
+  it('não permite que outro payload assuma uma key in_flight antiga', async () => {
+    const sessionId = await seedSession();
+    const key = crypto.randomUUID();
+    const original = payload(sessionId, CARDS.approve);
+    const different = payload(sessionId, CARDS.decline);
+    const spy = spyProvider();
+
+    await db.query(
+      `INSERT INTO idempotency_keys
+         (merchant_id, endpoint, key, request_hash, state, locked_at, expires_at)
+       VALUES ($1, 'POST /v1/payments', $2, $3, 'in_flight',
+               now() - interval '5 minutes', now() + interval '1 hour')`,
+      [M, key, hashRequest(original)],
+    );
+
+    const result = await createPayment(
+      db,
+      { merchantId: M, idempotencyKey: key, body: different },
+      spy,
+    );
+
+    expect(result.status).toBe(422);
+    expect((result.body as any).error).toBe('idempotency_key_reuse');
+    expect(spy.calls()).toBe(0);
+    expect(await countPayments(sessionId)).toBe(0);
+  });
+
+  it('permite que o mesmo payload retome uma key in_flight antiga', async () => {
+    const sessionId = await seedSession();
+    const key = crypto.randomUUID();
+    const body = payload(sessionId);
+    const spy = spyProvider();
+
+    await db.query(
+      `INSERT INTO idempotency_keys
+         (merchant_id, endpoint, key, request_hash, state, locked_at, expires_at)
+       VALUES ($1, 'POST /v1/payments', $2, $3, 'in_flight',
+               now() - interval '5 minutes', now() + interval '1 hour')`,
+      [M, key, hashRequest(body)],
+    );
+
+    const result = await createPayment(
+      db,
+      { merchantId: M, idempotencyKey: key, body },
+      spy,
+    );
+
+    expect(result.status).toBe(200);
+    expect(spy.calls()).toBe(1);
+    expect(await countPayments(sessionId)).toBe(1);
+  });
+});
+
+describe('Idempotência — TTL e cleanup', () => {
+  it('uma key vencida deixa de produzir replay e pode executar novamente', async () => {
+    const sessionId = await seedSession();
+    const key = crypto.randomUUID();
+    const declinedBody = payload(sessionId, CARDS.decline);
+    const approvedBody = payload(sessionId, CARDS.approve);
+    const spy = spyProvider();
+
+    const first = await createPayment(
+      db,
+      { merchantId: M, idempotencyKey: key, body: declinedBody },
+      spy,
+    );
+    await db.query(
+      `UPDATE idempotency_keys SET expires_at=now() - interval '1 second'
+        WHERE merchant_id=$1 AND endpoint='POST /v1/payments' AND key=$2`,
+      [M, key],
+    );
+    const second = await createPayment(
+      db,
+      { merchantId: M, idempotencyKey: key, body: approvedBody },
+      spy,
+    );
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect((first.body as any).status).toBe('failed');
+    expect((second.body as any).status).toBe('succeeded');
+    expect((second.body as any).id).not.toBe((first.body as any).id);
+    expect(spy.calls()).toBe(2);
+    expect(await countPayments(sessionId, 'failed')).toBe(1);
+    expect(await countPayments(sessionId, 'succeeded')).toBe(1);
+  });
+
+  it('remove somente o lote solicitado e preserva keys ainda válidas', async () => {
+    const expired = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+    const valid = crypto.randomUUID();
+    const active = crypto.randomUUID();
+
+    for (const key of expired) {
+      await db.query(
+        `INSERT INTO idempotency_keys
+           (merchant_id, endpoint, key, request_hash, state, locked_at, expires_at)
+         VALUES ($1, 'POST /v1/payments', $2, 'hash', 'completed', now(),
+                 now() - interval '1 hour')`,
+        [M, key],
+      );
+    }
+    await db.query(
+      `INSERT INTO idempotency_keys
+         (merchant_id, endpoint, key, request_hash, state, locked_at, expires_at)
+       VALUES ($1, 'POST /v1/payments', $2, 'hash', 'completed', now(),
+               now() + interval '1 hour')`,
+      [M, valid],
+    );
+    await db.query(
+      `INSERT INTO idempotency_keys
+         (merchant_id, endpoint, key, request_hash, state, locked_at, expires_at)
+       VALUES ($1, 'POST /v1/payments', $2, 'hash', 'in_flight', now(),
+               now() - interval '1 hour')`,
+      [M, active],
+    );
+
+    expect(await cleanupExpired(db, 2)).toBe(2);
+    expect(await cleanupExpired(db, 2)).toBe(1);
+    expect(await cleanupExpired(db, 2)).toBe(0);
+
+    const remaining = await db.query(
+      `SELECT key FROM idempotency_keys WHERE merchant_id=$1`,
+      [M],
+    );
+    expect(remaining.rows.map((row) => row.key).sort()).toEqual([active, valid].sort());
   });
 });
 
