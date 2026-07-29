@@ -1,9 +1,11 @@
 # Demonstração
 
-## 1. Subir a stack
+## 1. Instalar e subir a stack
 
 ```bash
-docker compose up --build
+npm ci
+npm run build
+npm run compose:up
 ```
 
 Confirme que os quatro containers estão ativos e o banco está saudável:
@@ -15,6 +17,7 @@ docker compose ps
 ## 2. Gates automatizados
 
 ```bash
+npm test
 npm run validate:embed
 npm run validate:cards
 npm run stress
@@ -83,5 +86,5 @@ docker compose exec db psql -U pagflux -d pagflux -c \
 ## 6. Encerrar
 
 ```bash
-docker compose down
+npm run compose:down
 ```

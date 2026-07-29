@@ -64,11 +64,28 @@ As decisões completas estão em:
 
 ## 4. Como executar
 
-Pré-requisitos: Docker Desktop com engine Linux e Docker Compose.
+Pré-requisitos:
+
+- Node.js 20 ou superior;
+- Docker Desktop com engine Linux e Docker Compose.
+
+Se `docker` ainda não for reconhecido após a instalação do Docker Desktop,
+feche e reabra o terminal e confirme o ambiente com `docker version`.
+
+Após clonar o repositório:
 
 ```bash
-docker compose up --build
+npm ci
+npm run build
 ```
+
+Para subir a aplicação:
+
+```bash
+npm run compose:up
+```
+
+Esse script apenas agrega `docker compose up --build`.
 
 Serviços:
 
@@ -91,26 +108,20 @@ docker compose stop
 Para remover a stack:
 
 ```bash
-docker compose down
+npm run compose:down
 ```
 
 ## 5. Testes e evidências
 
-Com a stack ativa:
+Com a stack ativa, o comando oficial da suíte é:
 
 ```bash
-DATABASE_URL=postgres://pagflux:pagflux@localhost:5432/pagflux \
-PROVIDER_URL=http://localhost:4001 \
-npm test --workspace packages/api
+npm test
 ```
 
-No PowerShell:
-
-```powershell
-$env:DATABASE_URL = 'postgres://pagflux:pagflux@localhost:5432/pagflux'
-$env:PROVIDER_URL = 'http://localhost:4001'
-npm test --workspace packages/api
-```
+Ele agrega a suíte real de `packages/api`. Por padrão, o Vitest usa o
+PostgreSQL e o adquirente expostos pelo Compose em `localhost`;
+`DATABASE_URL` e `PROVIDER_URL` podem apontar para outro ambiente.
 
 Resultado de referência: **4 arquivos e 28 testes aprovados**. A estratégia,
 matriz de concorrência e três mutações executadas estão em
@@ -123,6 +134,20 @@ npm run stress
 npm run validate:cards
 npm run validate:embed
 ```
+
+### Scripts por pacote
+
+| Pacote | Scripts | Uso |
+|---|---|---|
+| raiz | `build`, `test`, `compose:up`, `compose:down` | comandos oficiais para avaliadores |
+| `packages/api` | `build`, `test` | compilação TypeScript e suíte Vitest real |
+| `packages/checkout-web` | `build` | Vite gera os arquivos servidos pela API |
+| `packages/merchant-demo` | `start` | iniciado pelo Docker com `tsx` |
+| `packages/mock-acquirer` | `start` | iniciado pelo Docker com `tsx` |
+
+Não há scripts `dev` porque o workflow oficial é o Compose. API e checkout
+não possuem `start` locais: a imagem executa `dist/server.js`, e o checkout
+é estático dentro da API.
 
 ## 6. Cartões e demonstração
 

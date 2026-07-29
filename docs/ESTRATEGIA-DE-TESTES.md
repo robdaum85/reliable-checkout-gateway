@@ -27,10 +27,13 @@ falha do sistema, não como motivo para repetir até passar.
 Com os containers ativos:
 
 ```bash
-DATABASE_URL=postgres://pagflux:pagflux@localhost:5432/pagflux \
-PROVIDER_URL=http://localhost:4001 \
-npm test --workspace packages/api
+npm test
 ```
+
+O agregador raiz chama a suíte de `packages/api`. Por padrão, o Vitest usa
+o PostgreSQL e o adquirente expostos pelo Compose em `localhost`; as
+variáveis `DATABASE_URL` e `PROVIDER_URL` permitem apontar para outro
+ambiente.
 
 Resultado de referência em 29/07/2026: **4 arquivos e 28 testes aprovados**.
 
