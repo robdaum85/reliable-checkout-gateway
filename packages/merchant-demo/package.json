@@ -1,0 +1,15 @@
+{
+  "name": "pagflux-merchant-demo",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/server.ts"
+  },
+  "dependencies": {
+    "express": "^4.19.0",
+    "pg": "^8.4.0"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "pagflux-monorepo",
+  "private": true,
+  "workspaces": [
+    "packages/api",
+    "packages/checkout-web",
+    "packages/merchant-demo",
+    "packages/mock-acquirer"
+  ],
+  "devDependencies": {
+    "@types/node": "^26.1.2",
+    "@types/pg": "^8.20.0"
+  }
+}

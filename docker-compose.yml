@@ -1,0 +1,57 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pagflux
+      POSTGRES_PASSWORD: pagflux
+      POSTGRES_DB: pagflux
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pagflux"]
+      interval: 2s
+      retries: 15
+    volumes:
+      - ./packages/api/src/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+
+  mock-acquirer:
+    build:
+      context: .
+      dockerfile: packages/mock-acquirer/Dockerfile
+    ports:
+      - "4001:4001"
+
+  api:
+    build:
+      context: .
+      dockerfile: packages/api/Dockerfile
+    environment:
+      DATABASE_URL: postgres://pagflux:pagflux@db:5432/pagflux
+      PROVIDER_URL: http://mock-acquirer:4001
+      SESSION_TTL_MINUTES: 30
+      IDEMPOTENCY_TTL_HOURS: 24
+    depends_on:
+      db:
+        condition: service_healthy
+      mock-acquirer:
+        condition: service_started
+    ports:
+      - "4000:4000"
+
+  merchant-demo:
+    build:
+      context: .
+      dockerfile: packages/merchant-demo/Dockerfile
+    environment:
+      DATABASE_URL: postgres://pagflux:pagflux@db:5432/pagflux
+      PAGFLUX_ORIGIN: http://api:4000
+      MERCHANT_ORIGIN: http://localhost:3000
+      PAGFLUX_WEBHOOK_SECRET: whsec_demo_do_not_use_in_prod
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        condition: service_started
+    ports:
+      - "3000:3000"

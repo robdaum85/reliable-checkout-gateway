@@ -1,0 +1,117 @@
+/* Layout deliberadamente sobrio: o enunciado tira UI do escopo, então o
+   custo aqui é mínimo. O que não é negociável mesmo em UI simples:
+   foco visível, alvos de toque grandes o bastante e contraste adequado —
+   isto roda dentro do site de terceiros e representa o gateway. */
+:root {
+  --ink: #14181f;
+  --muted: #626a76;
+  --line: #d9dde3;
+  --brand: #1e5ea6;
+  --danger: #b3261e;
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: #fff;
+}
+
+.checkout {
+  max-width: 420px;
+  margin: 0 auto;
+  padding: 24px 20px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+h1 { font-size: 19px; margin: 0; }
+.muted { color: var(--muted); margin: 0; }
+
+.amount {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.amount strong { font-size: 22px; }
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+input {
+  font: inherit;
+  color: var(--ink);
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+}
+input:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+  border-color: var(--brand);
+}
+
+button {
+  font: 600 15px/1 inherit;
+  padding: 14px;
+  margin-top: 6px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--brand);
+  color: #fff;
+  cursor: pointer;
+}
+button:disabled { background: #9aa3ae; cursor: not-allowed; }
+button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+.alert {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: #fdecea;
+  color: var(--danger);
+}
+.notice {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: #eef2f7;
+  color: var(--muted);
+}
+
+/* Indeterminado de propósito: não sabemos quanto o adquirente vai demorar,
+   e uma barra que finge saber é pior que uma que assume não saber. */
+.bar {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--line);
+  overflow: hidden;
+  position: relative;
+}
+.bar::after {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 40%;
+  background: var(--brand);
+  animation: slide 1.1s ease-in-out infinite;
+}
+@keyframes slide {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(250%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bar::after { animation: none; width: 100%; opacity: .45; }
+}
