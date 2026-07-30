@@ -394,25 +394,6 @@ concorrência, consistência e webhooks.
 No fim, achei mais interessante entregar poucos componentes com regras bem
 provadas do que aumentar a arquitetura para ela parecer mais completa.
 
-## O que faria diferente em produção
-
-Eu manteria as garantias principais, mas mudaria várias fronteiras
-operacionais:
-
-1. hosted fields ou tokenização antes de aceitar cartões reais;
-2. autenticação e autorização dos endpoints internos;
-3. segredo individual por merchant, rotação e gestão em cofre;
-4. OpenTelemetry, métricas e alertas para reconciliação e outbox;
-5. circuit breaker e políticas claras de timeout;
-6. workers separados quando precisarem de escala ou deploy independente;
-7. dashboard de outbox, replay controlado e estratégia de dead-letter;
-8. políticas comerciais de retenção e arquivamento;
-9. browser matrix, acessibilidade, caos e carga prolongada.
-
-Uma fila externa só entraria quando throughput ou isolamento operacional
-justificassem o custo. Para o volume desta demonstração, a outbox no
-PostgreSQL mantém a garantia durável com menos componentes.
-
 ---
 
 # Apêndice A — Por dentro do fluxo de pagamento
@@ -545,8 +526,9 @@ Proteções efetivamente implementadas:
 | Hosted fields | campos sensíveis isolados | alta ao redor dos campos | depende do provider | reduzido com tokenização | média/alta |
 | SDK/tokenização | token antes do backend merchant | alta | depende da implementação | reduzido, não automaticamente zero | alta |
 
-Em produção, eu tenderia a iframe cross-origin, hosted fields ou tokenização,
-dependendo do equilíbrio entre isolamento, experiência e personalização.
+Em um cenário real, iframe cross-origin, hosted fields ou tokenização seriam
+alternativas a avaliar conforme o equilíbrio desejado entre isolamento,
+experiência e personalização.
 
 # Apêndice D — Como tratei os webhooks
 
@@ -594,7 +576,7 @@ Nenhum dado completo de cartão é persistido; somente os quatro últimos
 dígitos ficam associados ao pagamento. Ainda assim, isso não torna a solução
 certificada ou adequada para processar cartões reais.
 
-Métricas que eu acompanharia em produção:
+Métricas relevantes para acompanhar a operação:
 
 - pagamentos iniciados, aprovados, recusados e presos em `processing`;
 - idade e volume de reconciliações;
