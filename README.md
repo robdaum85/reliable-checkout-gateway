@@ -1,172 +1,242 @@
 # PagFlux
 
-## 1. Visão geral
+O fluxo feliz de um pagamento é relativamente simples.
 
-PagFlux é uma implementação de gateway de pagamentos focada nas garantias
-que mais importam quando há dinheiro envolvido: idempotência persistida,
-proteção contra cobrança dupla, transações curtas, reconciliação de falhas
-ambíguas e entrega de webhook via outbox.
+O desafio real começa nas perguntas ao redor.
 
-O monorepo contém quatro processos em containers:
+Quando comecei a desenhar a arquitetura, percebi que o checkout em si era a
+parte mais direta do problema. O que consumiria tempo de verdade eram os
+casos em que duas requisições chegam juntas, o provider demora dez segundos
+ou uma cobrança é aprovada pouco antes de a conexão cair.
 
-- API Fastify + checkout React servido como arquivo estático;
-- PostgreSQL;
-- adquirente simulado;
-- loja de demonstração com consumidor de webhook.
+Por isso não tentei reproduzir todas as funcionalidades de um gateway.
+Concentrei o projeto em consistência, idempotência, reconciliação e webhooks.
+São justamente os pontos que aparecem quando o fluxo deixa de ser feliz.
 
-O checkout é compilado em um estágio do Dockerfile da API. Não existe um
-quinto processo para o frontend.
+Se você tem poucos minutos, leia até [Como validar](#como-validar). Os
+apêndices funcionam como caderno de engenharia: registram as políticas
+completas, as escolhas de segurança e os limites conhecidos.
 
-## 2. Comportamento sob carga
+## O problema que tentei resolver
 
-O teste reproduzível `npm run stress` executou dois lotes de 50 pagamentos
-simultâneos com o cartão lento `4000 0000 0000 9995`, que leva 10 segundos
-no adquirente.
+Criar uma sessão, receber os dados do cartão, chamar o provider e avisar o
+merchant não tem muito mistério. As dúvidas começaram aqui:
 
-| Cenário | HTTP | Pagamentos | `succeeded` | Chamadas ao provider | Health máximo |
-|---|---:|---:|---:|---:|---:|
-| mesma sessão e mesma chave | `1×200`, `49×409` | 1 | 1 | 1 | 36,11 ms |
-| mesma sessão e chaves diferentes | `1×200`, `49×409` | 1 | 1 | 1 | 2,91 ms |
+- e se o comprador clicar duas vezes?
+- e se duas instâncias receberem a mesma requisição?
+- e se chegarem chaves diferentes para a mesma sessão?
+- e se o provider aprovar, mas responder `500`?
+- e se o processo morrer entre a cobrança e o commit?
+- e se o webhook chegar repetido ou fora de ordem?
 
-Os valores foram observados localmente em 29/07/2026 e não representam um
-benchmark de capacidade. A evidência procurada é que as invariantes
-continuam verdadeiras sob contenção e que I/O lento não ocupa conexões do
-pool.
+Minha preocupação era conseguir provar essas respostas. Não queria depender
+apenas da explicação do README. Por isso praticamente todas elas aparecem
+também nos testes ou em algum script de validação.
 
-Na suíte, cinco pagamentos de 10 segundos são mantidos simultaneamente no
-provider. Depois que todos alcançam a chamada externa, uma consulta simples
-ao PostgreSQL continua respondendo em menos de 1 segundo. A mutação que
-move essa rede para dentro da transação esgota um pool de cinco conexões e
-produz `timeout exceeded when trying to connect`.
+## O que priorizei
 
-## 3. Arquitetura e fluxo principal
+Depois dos primeiros rascunhos percebi que precisava de alguns critérios para
+não deixar o projeto crescer sem necessidade. Acabei usando quatro decisões
+como guia durante toda a implementação:
+
+1. **Uma checkout session não pode produzir duas cobranças aprovadas.**
+2. **Uma chamada de rede nunca deve manter uma transação do banco aberta.**
+3. **A mesma Idempotency-Key deve reproduzir a mesma resposta pública.**
+4. **Um estado final só existe junto com o evento que será entregue ao
+   merchant.**
+
+O que ficou fora desse recorte está documentado em
+[O que ficou de fora](#apêndice-e--o-que-ficou-de-fora). Procurei manter a
+arquitetura proporcional ao problema. Sempre que uma solução mais simples
+atendia ao requisito com segurança, preferi esse caminho.
+
+## Arquitetura em cinco minutos
 
 ```mermaid
 flowchart LR
     M[Merchant] -->|cria| S[Checkout Session]
     S --> C[Checkout React]
-    C -->|POST /v1/payments| A[API]
-    A -->|charge| P[Provider]
-    A -->|estado + evento atômicos| O[(PostgreSQL + Outbox)]
-    O --> W[Webhook Worker]
+    C -->|POST /v1/payments| A[API Fastify]
+    A -->|charge / query| P[Mock Acquirer]
+    A -->|estado + outbox| D[(PostgreSQL)]
+    D --> W[Webhook Worker]
     W -->|HMAC + retry| MC[Merchant Consumer]
 ```
 
-O núcleo usa três transações curtas: claim da chave de idempotência,
-reserva do pagamento e desfecho com outbox. A chamada HTTP ao adquirente
-fica entre a reserva e o desfecho, sem transação aberta.
+O monorepo sobe quatro processos:
 
-As decisões completas estão em:
+- API Fastify, que também serve o build estático do checkout React;
+- PostgreSQL;
+- adquirente simulado;
+- merchant de demonstração, incluindo o consumidor de webhook.
+
+O frontend é compilado durante o build da imagem da API. Ele não cria um
+quinto serviço.
+
+### O caminho de um pagamento
+
+Essa provavelmente foi a primeira decisão da arquitetura.
+
+Não fazia sentido deixar uma transação aberta enquanto eu esperava uma
+chamada HTTP que poderia demorar dez segundos.
+
+Então preferi dividir o fluxo em etapas menores:
+
+```text
+TX0  claim da Idempotency-Key
+
+TX1  lock da sessão
+     validação de estado e expiração
+     reserva do pagamento como processing
+     commit
+
+     chamada HTTP ao provider — sem transação aberta
+
+TX2  desfecho do pagamento
+     atualização da sessão
+     insert na outbox
+     persistência da resposta idempotente
+     commit
+```
+
+`SELECT ... FOR UPDATE` serializa apenas as reservas da mesma sessão. Duas
+constraints parciais completam a defesa no banco: uma tentativa
+`pending/processing` por sessão e, como garantia final, no máximo um
+`succeeded`.
+
+Os detalhes dessas decisões estão registrados em:
 
 - [ADR-0001 — lock e constraints](docs/adr/0001-locking-e-constraint-para-duplo-pagamento.md);
 - [ADR-0002 — I/O fora da transação](docs/adr/0002-io-do-adquirente-fora-da-transacao.md);
 - [ADR-0003 — idempotência insert-first](docs/adr/0003-idempotencia-insert-first.md).
 
-A retenção das Idempotency-Keys usa 24 horas por padrão. O Compose aceita
-`IDEMPOTENCY_TTL_HOURS`, `IDEMPOTENCY_STALE_SECONDS`,
-`IDEMPOTENCY_CLEANUP_BATCH_SIZE` e `IDEMPOTENCY_CLEANUP_INTERVAL_MS` para
-ajustar TTL, retomada de operações órfãs e limpeza em lotes.
+## Como pensei a consistência
 
-### Política de replay da Idempotency-Key
+Idempotência não é apenas impedir uma segunda chamada ao provider. O cliente
+precisa receber a mesma resposta que recebeu antes, inclusive depois de um
+reinício da API.
 
-| Resposta pública | Memorizada? | Comportamento posterior | Justificativa |
-|---|---:|---|---|
-| `200 succeeded` | Sim | mesmo status e body | desfecho definitivo |
-| `200 failed` | Sim | mesmo status, body e motivo | recusa definitiva daquela tentativa |
-| `202 processing` | Sim | mesmo `202`, sem chamar o provider | resposta pública original |
-| `409 request_in_progress` | Não | recalculado; inclui `Retry-After: 1` | estado transitório |
-| `409 session_already_paid` | Sim | mesmo conflito | sessão já concluída |
-| `409 payment_already_in_progress` | Sim | mesmo conflito | outra tentativa reservou a sessão |
-| `410 session_expired` | Sim | mesmo status e body | sessão não volta a ser pagável |
-| `422 idempotency_key_reuse` | Não | recalculado pela divergência de hash | a key não representa dois payloads |
-| `500` inesperado | Não | permite takeover depois da janela stale | erro não conclusivo |
+Por isso, a key é persistida com:
 
-O hash usa serialização estável do payload. Respostas memorizadas ficam em
-JSONB e todas as respostas do domínio usam serialização canônica, tornando
-primeira resposta e replay idênticos byte a byte, inclusive após reinício da
-API. O TTL começa na conclusão; o cleaner remove expiradas em lotes e
-protege keys `in_flight`. Takeover stale só ocorre com o mesmo
-`request_hash`.
+- hash estável do payload;
+- estado `in_flight` ou `completed`;
+- status HTTP;
+- body público;
+- pagamento relacionado;
+- expiração.
 
-### Ciclo da key no checkout
+Para evitar pequenas diferenças no replay, a API sempre monta a resposta na
+mesma ordem antes de enviá-la. Na validação, comparei a primeira resposta e o
+replay byte a byte, inclusive depois de reiniciar a API.
 
-| Situação | Reutiliza a key? | Cria nova key? |
-|---|---:|---:|
-| erro de rede sem desfecho conhecido | Sim | Não |
-| resposta/replay `202` | Sim | Não |
-| polling por `payment_id` | não precisa enviar key | Não |
-| refresh durante processamento | mantém referência e consulta o servidor | não dispara cobrança |
-| recusa final | Não na tentativa seguinte | Sim |
-| payload do cartão alterado | Não | Sim |
-| sessão expirada | Não | pagamento bloqueado |
-| sucesso | Não | estado terminal |
+### Uma decisão que mudou durante o projeto
 
-## 4. Como executar
+A implementação inicial já possuía uma tabela de idempotência, mas a revisão
+do caso `4000 0000 0000 0119` mostrou que impedir duplicidade ainda não era
+suficiente. O provider podia aprovar internamente, devolver `500` e deixar a
+API com um resultado ambíguo.
 
-Pré-requisitos:
+Passei então a persistir também o `202 processing`. O replay devolve
+exatamente esse mesmo `202`, sem consultar o provider novamente. Um
+reconciliador busca a cobrança pela referência e conclui pagamento, sessão e
+outbox quando encontra a aprovação.
+
+A mesma revisão trouxe outras duas correções importantes:
+
+- takeover de uma key stale só acontece com o mesmo `request_hash`;
+- TTL e cleanup passaram a ter comportamento lógico efetivo, inclusive com
+  proteção para keys `in_flight`.
+
+A primeira versão passava em praticamente todos os testes, mas a auditoria
+mostrou que ainda havia casos em que o contrato não estava sendo cumprido.
+Foi um bom aprendizado: teste verde não significa necessariamente
+comportamento correto.
+
+## Como executar
+
+### Pré-requisitos
 
 - Node.js 20.19+ ou 22.12+;
 - npm 10+;
-- Docker Desktop com engine Linux e Docker Compose v2;
-- portas locais livres: `3000`, `4000`, `4001` e `5432`.
+- Docker Desktop com containers Linux e Docker Compose v2;
+- portas `3000`, `4000`, `4001` e `5432` disponíveis.
 
-O fluxo funciona em Linux, macOS e Windows com containers Linux. Se
-`docker` não for reconhecido após a instalação do Docker Desktop,
-feche e reabra o terminal e confirme o ambiente com `docker version`.
+O fluxo funciona em Linux, macOS e Windows. No Windows, se `docker` não for
+reconhecido logo após a instalação, reabra o terminal e confirme com
+`docker version`.
 
-O Compose já possui valores locais funcionais. Para personalizar, copie
-`.env.example` para `.env` (`Copy-Item .env.example .env` no PowerShell).
-Isso é opcional para a demo. `PAGFLUX_WEBHOOK_SECRET` é somente um segredo
-local, deve coincidir com o seed e nunca deve ser reutilizado em produção.
-O `.env.example` documenta valores padrão, unidades e impacto.
+O Compose já possui valores adequados para a demonstração. O `.env` é
+opcional:
 
-Após clonar o repositório:
+```bash
+cp .env.example .env
+```
+
+No PowerShell:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+O segredo HMAC presente no exemplo é exclusivamente local. Ele deve coincidir
+com o seed e nunca deve ser reutilizado em produção.
+
+### Instalação e subida
 
 ```bash
 npm ci
 npm run build
-```
-
-Para subir a aplicação:
-
-```bash
 npm run compose:up
 ```
 
-Esse script apenas agrega `docker compose up --build`.
+`compose:up` agrega `docker compose up --build`. Na primeira criação do
+volume, o PostgreSQL executa `01-schema.sql` e `02-seed.sql`. A API também
+aplica o schema idempotente ao iniciar.
 
-Na primeira criação do volume, o PostgreSQL executa `01-schema.sql` e
-`02-seed.sql`. A API também aplica o schema idempotente ao iniciar. A stack
-está pronta quando `docker compose ps` mostra banco e API como `healthy`.
-
-Serviços:
-
-| Componente | URL/porta |
-|---|---|
-| Loja demo | http://localhost:3000/produto |
-| API e checkout | http://localhost:4000 |
-| Adquirente simulado | http://localhost:4001 |
-| PostgreSQL | `localhost:5432` |
-
-`GET http://localhost:4000/health` confirma que o processo HTTP está vivo.
-`GET http://localhost:4000/ready` executa `SELECT 1` e confirma que API e
-PostgreSQL estão prontos; esse endpoint é o healthcheck do Compose.
-
-Para parar sem remover os containers:
+Confira o estado:
 
 ```bash
+docker compose ps
+```
+
+A stack está pronta quando PostgreSQL e API aparecem como `healthy`.
+
+### Serviços
+
+| Componente | Endereço correto | Resultado esperado |
+|---|---|---|
+| Loja demo | [http://localhost:3000/produto](http://localhost:3000/produto) | página do produto e iframe do checkout |
+| API — health | [http://localhost:4000/health](http://localhost:4000/health) | `{"ok":true}` |
+| API — readiness | [http://localhost:4000/ready](http://localhost:4000/ready) | processo e PostgreSQL prontos |
+| Mock — health | [http://localhost:4001/health](http://localhost:4001/health) | `{"ok":true}` |
+| Mock — estatísticas | [http://localhost:4001/internal/stats](http://localhost:4001/internal/stats) | chamadas e cobranças do mock |
+| PostgreSQL | `localhost:5432` | conexão TCP; não abrir no navegador |
+
+As raízes `http://localhost:4000/` e `http://localhost:4001/` respondem `404`
+por design: não existe rota `GET /`. Isso confirma que o processo respondeu,
+mas não é um endpoint funcional.
+
+A porta `5432` fala o protocolo PostgreSQL, não HTTP. Para verificá-la:
+
+```bash
+docker compose exec db pg_isready -U pagflux
+docker compose exec db psql -U pagflux -d pagflux
+```
+
+### Parar, remover e reconstruir
+
+```bash
+# pausa sem remover containers
 docker compose stop
-```
 
-Para remover a stack:
-
-```bash
+# remove containers e rede, preservando os dados
 npm run compose:down
+
+# remove também o volume PostgreSQL
+docker compose down -v
 ```
 
-`docker compose down` preserva o volume do PostgreSQL. `docker compose
-down -v` também apaga os dados locais. Para simular um avaliador partindo
-do zero:
+Para reproduzir o ambiente de um avaliador partindo do zero:
 
 ```bash
 docker compose down -v
@@ -174,210 +244,386 @@ docker compose build --no-cache
 docker compose up -d
 ```
 
-Isso força o rebuild, recria o banco, aplica schema e executa o seed.
+Esse ciclo força o rebuild das imagens, recria o banco, aplica o schema e
+executa o seed.
 
-## 5. Testes e evidências
+## Como validar
 
-Com a stack ativa, o comando oficial da suíte é:
+Antes do primeiro E2E, instale o Chromium gerenciado pelo Playwright:
 
 ```bash
-npm test
+npx playwright install chromium
 ```
 
-Ele agrega as suítes de `packages/api` e `packages/checkout-web`. Os testes
-da API usam o PostgreSQL e o adquirente expostos pelo Compose em
-`localhost`; `DATABASE_URL` e `PROVIDER_URL` podem apontar para outro
-ambiente.
-
-Resultado de referência: **6 arquivos e 45 testes aprovados** na suíte
-principal, além do E2E Playwright. A estratégia,
-matriz de concorrência e três mutações executadas estão em
-[docs/ESTRATEGIA-DE-TESTES.md](docs/ESTRATEGIA-DE-TESTES.md).
-
-Validações e gates:
+Com a stack ativa:
 
 ```bash
 npm run build
 npm test
 npm run test:ui
 npm run test:e2e
-npm run stress
 npm run validate:cards
 npm run validate:embed
+npm run stress
 npm run audit:runtime
 ```
 
-- `test:ui`: prova os seis estados obrigatórios em React/jsdom;
-- `test:e2e`: usa Chromium real, iframe e SDK reais, valida a navegação da
-  janela pai, estado final e webhook;
-- `validate:cards`: prova os quatro contratos do mock;
-- `validate:embed`: prova proxy, SDK, CSP e assets;
-- `stress`: executa 50 concorrentes por cenário;
-- `audit:runtime`: exige zero vulnerabilidades runtime high/critical.
+O que cada gate prova:
 
-Para executar uma suíte específica:
+| Comando | Evidência |
+|---|---|
+| `npm run build` | checkout Vite e API TypeScript compilam |
+| `npm test` | 45 testes de API, concorrência, outbox, frontend e SDK |
+| `npm run test:ui` | os seis estados obrigatórios do checkout |
+| `npm run test:e2e` | Chromium, iframe, SDK e navegação real da janela pai |
+| `npm run validate:cards` | contratos dos quatro cartões até o merchant |
+| `npm run validate:embed` | produto, proxy, SDK, CSP, JavaScript e CSS |
+| `npm run stress` | 50 concorrentes por cenário e regras de consistência no banco |
+| `npm run audit:runtime` | zero vulnerabilidades runtime high/critical |
+
+Para executar uma suíte isolada:
 
 ```bash
 npm test --workspace packages/api -- tests/idempotency.test.ts
 npm test --workspace packages/checkout-web -- tests/postMessage.test.ts
 ```
 
-### Scripts por pacote
+O roteiro manual, incluindo inspeção de banco e HMAC, está em
+[DEMO.md](DEMO.md). A matriz de testes e as mutações usadas para provar essas
+regras estão em
+[docs/ESTRATEGIA-DE-TESTES.md](docs/ESTRATEGIA-DE-TESTES.md).
 
-| Pacote | Scripts | Uso |
-|---|---|---|
-| raiz | `build`, `test`, `test:ui`, `test:e2e`, `audit:runtime`, `compose:up`, `compose:down` | comandos oficiais para avaliadores |
-| `packages/api` | `build`, `test` | compilação TypeScript e suíte Vitest real |
-| `packages/checkout-web` | `build`, `test` | build Vite e testes do canal `postMessage`/SDK |
-| `packages/merchant-demo` | `start` | iniciado pelo Docker com `tsx` |
-| `packages/mock-acquirer` | `start` | iniciado pelo Docker com `tsx` |
+## Casos interessantes
 
-Não há scripts `dev` porque o workflow oficial é o Compose. API e checkout
-não possuem `start` locais: a imagem executa `dist/server.js`, e o checkout
-é estático dentro da API.
+### A aprovação comum — `4242`
 
-## 6. Cartões e demonstração
+`4242 4242 4242 4242` leva entre 200 e 500 ms e termina em `succeeded`. O
+E2E comprova o fluxo inteiro:
 
-| Cartão | Comportamento |
-|---|---|
-| `4242 4242 4242 4242` | aprovado |
-| `4000 0000 0000 0002` | recusado por saldo insuficiente; sessão continua aberta |
-| `4000 0000 0000 9995` | aprovado após 10 segundos |
-| `4000 0000 0000 0119` | provider aprova e responde erro; API retorna `202` e reconcilia |
+```text
+produto → iframe → processing → succeeded → postMessage
+→ SDK → navegação do parent → /obrigado
+```
 
-`npm run validate:cards` comprovou para os quatro casos: resposta inicial,
-estado final do pagamento, estado da sessão, outbox `delivered` e pedido
-correspondente no banco do merchant.
+O teste também consulta o banco e exige sessão `completed`, outbox
+`delivered`, pedido `paid` e uma única chamada ao provider.
 
-O roteiro manual está em [DEMO.md](DEMO.md).
+### A recusa — `0002`
 
-## 7. Decisões de consistência
+`4000 0000 0000 0002` devolve `failed` com
+`insufficient_funds`. A sessão permanece aberta porque o comprador pode
+tentar outro cartão. O checkout mostra uma mensagem compreensível e descarta
+a key anterior antes da nova tentativa.
 
-`SELECT ... FOR UPDATE` serializa reservas da mesma sessão antes de qualquer
-efeito externo. Ele foi escolhido no lugar de optimistic locking porque
-detectar o conflito depois da chamada ao adquirente seria tarde demais.
+### O provider lento — `9995`
 
-Dois índices únicos parciais formam a defesa no banco:
+`4000 0000 0000 9995` demora aproximadamente dez segundos e aprova. Esse
+caso existe para tornar visível uma decisão arquitetural: a espera acontece
+fora da transação.
 
-- uma tentativa `pending/processing` por sessão, para impedir múltiplas
-  chamadas ao provider;
-- um `succeeded` por sessão, como garantia final.
+O stress executado em 29/07/2026 observou:
 
-O outbox é inserido na mesma transação que conclui o pagamento. O worker usa
-`FOR UPDATE SKIP LOCKED`, retry com backoff e estado `dead` visível após
-esgotar tentativas.
+| Cenário | HTTP | Pagamentos | `succeeded` | Provider | Health máximo |
+|---|---:|---:|---:|---:|---:|
+| mesma sessão e mesma key | `1×200`, `49×409` | 1 | 1 | 1 | 11,71 ms |
+| mesma sessão e keys diferentes | `1×200`, `49×409` | 1 | 1 | 1 | 6,12 ms |
 
-Eventos possuem `version` monotônica por pagamento. O consumidor do
-merchant deduplica por `event_id` e só aplica versões maiores, portanto
-entregas repetidas ou fora de ordem não regridem o pedido.
+Isso não é um benchmark de capacidade. O objetivo é mais simples: verificar,
+sob contenção, que existe uma cobrança efetiva, nenhuma duplicidade e uma API
+responsiva durante o I/O lento.
 
-## 8. Por que React
+Na suíte, cinco pagamentos lentos ocupam simultaneamente o provider enquanto
+uma consulta ao PostgreSQL continua respondendo em menos de um segundo. Uma
+mutação que move a rede para dentro da transação esgota um pool de cinco
+conexões e produz `timeout exceeded when trying to connect`.
 
-React foi escolhido porque é a ferramenta de produção já dominada para
-modelar os seis estados do checkout e a integração via `postMessage`.
-Trocar de stack em um teste de 36 horas — com prazo real próximo de 14
-horas e 45% do peso concentrado em concorrência e transações — seria uma
-decisão de escopo errada. A interface usa apenas React e Vite; adicionar
-framework de fetch ou gerenciamento global de estado não traria garantia
-relevante para as poucas chamadas existentes.
+### A aprovação ambígua — `0119`
 
-## 9. Segurança, operação e limitações conhecidas
+`4000 0000 0000 0119` é o caso mais importante da demonstração:
 
-### Proxy do checkout
+1. o mock aprova e armazena a cobrança;
+2. a resposta HTTP volta como `500`;
+3. a API responde `202 processing`;
+4. o replay da key devolve o mesmo `202`, sem novo charge;
+5. o reconciliador consulta a referência no mock;
+6. pagamento, sessão e outbox são concluídos atomicamente;
+7. o merchant recebe o webhook.
 
-O fluxo é `merchant → /pagflux-embed → proxy → checkout`. HTML, JavaScript,
-CSS, assets e API passam pelo proxy; o navegador percebe merchant e checkout
-como same-origin. O proxy remove headers hop-by-hop e `content-length`,
-repassa CSP, reescreve o domínio de cookies e mantém redirects manuais.
+Marcar esse pagamento como `failed` apenas pelo timeout seria o pior desfecho:
+o cartão poderia ter sido debitado enquanto o pedido seria recusado.
 
-O modelo atende ao requisito, mas reduz deliberadamente o isolamento:
+## O que aprendi durante o projeto
 
-- o iframe se torna same-origin com a página da loja;
-- um merchant malicioso pode inspecionar ou alterar DOM/HTML, injetar
-  JavaScript, observar PAN, capturar eventos, alterar respostas, redirects,
-  recursos, headers e a própria CSP;
-- CSP reduz classes de ataque e `frame-ancestors` controla quem enquadra a
-  página, mas não cria uma fronteira de confiança contra a origem que
-  controla o proxy;
-- `X-Frame-Options` não é emitido porque não expressa allowlist moderna. Sob
-  o proxy, `frame-ancestors` protege principalmente contra terceiros, não
-  contra o próprio merchant;
-- um iframe cross-origin é mais seguro para dados sensíveis;
-- em produção, hosted fields e tokenização no domínio do provedor seriam a
-  direção adequada para reduzir escopo PCI.
+Algumas conclusões ficaram mais claras durante as revisões:
 
-Proteções implementadas: allowlist de origins, CSP `frame-ancestors`,
-`postMessage` sem `"*"`, validação de `origin`, `source`, canal, tipo e
-`success_url`, além do tratamento explícito dos headers no proxy. Elas não
-protegem contra um merchant deliberadamente malicioso que controla a origem.
+- **Idempotência é um contrato de resposta, não só uma trava.** Persistir o
+  efeito sem persistir status e body ainda permite um replay incorreto.
+- **O banco deve proteger a regra sozinho.** Lock de aplicação é útil,
+  mas índices parciais continuam valendo se um caminho novo esquecer a regra.
+- **Ambiguidade precisa aparecer no estado.** `processing` e reconciliação são
+  mais honestos do que adivinhar sucesso ou falha.
+- **Exactly-once na rede é uma promessa ruim.** O modelo real é entrega
+  at-least-once com consumidor idempotente.
+- **Segurança depende da topologia.** CSP não devolve o isolamento perdido
+  quando merchant e checkout se tornam same-origin.
+- **Documentação reproduzível faz parte da solução.** Um comando no README só
+  é útil se funcionar depois de `down -v` e build sem cache.
+
+## O que decidi não fazer
+
+Durante o desenvolvimento cheguei a considerar Redis para coordenar a
+idempotência e BullMQ para executar os workers.
+
+Desisti das duas ideias.
+
+Para o volume e para o objetivo do projeto, o PostgreSQL já resolvia os locks,
+a retenção das keys e a outbox. Redis e BullMQ acrescentariam mais dois
+componentes para instalar, observar e explicar, sem melhorar as garantias que
+eu precisava provar.
+
+Também considerei separar API, reconciliador e webhook worker em serviços
+independentes. Preferi mantê-los no mesmo processo por enquanto. As fronteiras
+de código já existem, e separar o deploy só faria sentido quando carga ou
+operação independente justificassem isso.
+
+No frontend segui o mesmo critério. Não havia requisito de framework nem de
+uma interface sofisticada. Usei React porque era a ferramenta com que eu
+conseguiria modelar os seis estados rapidamente e reservar mais tempo para
+concorrência, consistência e webhooks.
+
+No fim, achei mais interessante entregar poucos componentes com regras bem
+provadas do que aumentar a arquitetura para ela parecer mais completa.
+
+## O que faria diferente em produção
+
+Eu manteria as garantias principais, mas mudaria várias fronteiras
+operacionais:
+
+1. hosted fields ou tokenização antes de aceitar cartões reais;
+2. autenticação e autorização dos endpoints internos;
+3. segredo individual por merchant, rotação e gestão em cofre;
+4. OpenTelemetry, métricas e alertas para reconciliação e outbox;
+5. circuit breaker e políticas claras de timeout;
+6. workers separados quando precisarem de escala ou deploy independente;
+7. dashboard de outbox, replay controlado e estratégia de dead-letter;
+8. políticas comerciais de retenção e arquivamento;
+9. browser matrix, acessibilidade, caos e carga prolongada.
+
+Uma fila externa só entraria quando throughput ou isolamento operacional
+justificassem o custo. Para o volume desta demonstração, a outbox no
+PostgreSQL mantém a garantia durável com menos componentes.
+
+---
+
+# Apêndice A — Por dentro do fluxo de pagamento
+
+## Transações e constraints
+
+O núcleo usa três transações curtas:
+
+- **TX0:** tenta inserir a Idempotency-Key. Um conflito revela replay,
+  payload divergente ou requisição em andamento.
+- **TX1:** bloqueia a checkout session, valida expiração/estado e reserva o
+  pagamento como `processing`.
+- **TX2:** persiste o desfecho, atualiza a sessão, insere a outbox e conclui a
+  resposta idempotente.
+
+A chamada `charge` fica entre TX1 e TX2. Nenhum lock permanece durante a
+rede.
+
+`SELECT ... FOR UPDATE` foi escolhido em vez de optimistic locking porque
+descobrir o conflito depois de chamar o adquirente seria tarde demais.
+Advisory lock ou Redis lock adicionariam coordenação sem substituir as
+constraints finais do PostgreSQL.
+
+## Falhas parciais
+
+Se TX2 falhar durante o insert da outbox, a transação inteira sofre rollback:
+o pagamento reservado em TX1 permanece `processing`, a sessão não vira
+`completed` e nenhum evento parcial existe. O reconciliador pode retomar esse
+pagamento consultando a verdade no provider.
+
+Se o commit de TX2 funcionar, o evento já está durável. O worker pode estar
+fora do ar, reiniciar ou enfrentar falha de rede; o registro permanece
+`pending` até nova tentativa.
+
+# Apêndice B — Os detalhes da idempotência
+
+## Respostas memorizadas
+
+| Resposta pública | Memorizada? | Comportamento posterior | Motivo |
+|---|---:|---|---|
+| `200 succeeded` | Sim | mesmo status e body | desfecho definitivo |
+| `200 failed` | Sim | mesmo status, body e motivo | recusa definitiva da tentativa |
+| `202 processing` | Sim | mesmo `202`, sem provider | resposta pública original |
+| `409 request_in_progress` | Não | recalculado com `Retry-After: 1` | estado transitório |
+| `409 session_already_paid` | Sim | mesmo conflito | sessão concluída |
+| `409 payment_already_in_progress` | Sim | mesmo conflito | sessão já reservada |
+| `410 session_expired` | Sim | mesmo status e body | estado terminal |
+| `422 idempotency_key_reuse` | Não | recalculado pela divergência de hash | key não representa dois payloads |
+| `500` inesperado | Não | aceita takeover após a janela stale | erro não conclusivo |
+
+O TTL começa quando a operação termina. O padrão é 24 horas, configurável
+por `IDEMPOTENCY_TTL_HOURS`. O cleaner:
+
+- remove registros expirados em lotes;
+- usa `SKIP LOCKED`;
+- não remove uma key `in_flight` ativa;
+- permite takeover stale apenas depois de
+  `IDEMPOTENCY_STALE_SECONDS`;
+- preserva o hash original e rejeita payload divergente.
+
+## Ciclo da key no frontend
+
+| Situação | Reutiliza a key? | Cria nova key? |
+|---|---:|---:|
+| erro de rede sem desfecho | Sim | Não |
+| resposta ou replay `202` | Sim | Não |
+| polling por `payment_id` | key não é enviada | Não |
+| refresh durante processamento | consulta a tentativa existente | não dispara cobrança |
+| recusa final | Não na próxima tentativa | Sim |
+| payload alterado | Não | Sim |
+| sessão expirada | Não | pagamento bloqueado |
+| sucesso | Não | estado terminal |
+
+A referência fica em `sessionStorage`, indexada pela sessão e por um
+fingerprint sem PAN completo. Depois de um refresh, o checkout consulta o
+pagamento mais recente em vez de guardar dados do cartão ou reenviar o POST.
+
+# Apêndice C — Algumas observações sobre o proxy
+
+## O modelo implementado
+
+```text
+merchant
+  └── /pagflux-embed/*
+        └── proxy
+              └── checkout/API
+```
+
+HTML, JavaScript, CSS, assets e chamadas da API passam pelo proxy. Para o
+navegador, merchant e checkout pertencem à mesma origem.
+
+O proxy remove headers hop-by-hop e `content-length`, repassa CSP, reescreve
+o domínio de cookies e mantém redirects manuais. O checkout usa assets
+relativos para funcionar tanto diretamente quanto sob o prefixo do proxy.
+
+## O custo do same-origin
+
+O proxy foi uma decisão consciente de escopo. Ele simplifica a demonstração,
+mas não cria uma fronteira de segurança contra o merchant. Uma loja maliciosa
+pode, em princípio:
+
+- inspecionar ou alterar DOM e HTML;
+- injetar JavaScript;
+- observar PAN e outros campos;
+- capturar eventos;
+- alterar respostas, redirects, recursos, headers ou a própria CSP.
+
+CSP reduz algumas classes de ataque, mas não recupera o isolamento contra a
+origem que controla o proxy. `frame-ancestors` protege principalmente contra
+terceiros enquadrando o checkout. `X-Frame-Options` não é emitido porque não
+expressa uma allowlist moderna.
+
+Proteções efetivamente implementadas:
+
+- allowlist de origins;
+- CSP `frame-ancestors`;
+- `postMessage` sem target `"*"`;
+- validação de `event.origin` e `event.source`;
+- validação de canal e tipo;
+- validação da `success_url` contra a origem do merchant;
+- tratamento dos headers que atravessam o proxy.
+
+## Alternativas
 
 | Modelo | Isolamento | Customização | Cookies/tracking | Escopo PCI | Complexidade |
 |---|---|---|---|---|---|
-| Redirect hospedado | alto | baixa | first-party no gateway; jornada interrompida | menor para merchant | baixa no merchant |
+| Redirect hospedado | alto | baixa | first-party no gateway; interrompe a jornada | menor para merchant | baixa no merchant |
 | Iframe cross-origin | alto | média/limitada | cookies de terceiros podem ser bloqueados | menor | média |
 | Proxy same-origin | baixo | alta | first-party e observável pelo merchant | maior | alta e risco transferido |
-| Hosted fields | campos sensíveis isolados | alta ao redor dos campos | depende do provedor | reduzido com tokenização | média/alta |
+| Hosted fields | campos sensíveis isolados | alta ao redor dos campos | depende do provider | reduzido com tokenização | média/alta |
 | SDK/tokenização | token antes do backend merchant | alta | depende da implementação | reduzido, não automaticamente zero | alta |
 
-Gateways escolhem redirect ou iframe direto quando isolamento domina;
-hosted fields/SDK quando precisam equilibrar UX e isolamento. O proxy pode
-atender uma integração visual específica, mas transfere responsabilidade ao
-merchant e não é uma fronteira segura para dados sensíveis.
+Em produção, eu tenderia a iframe cross-origin, hosted fields ou tokenização,
+dependendo do equilíbrio entre isolamento, experiência e personalização.
 
-Nenhum dado completo de cartão é persistido; apenas os quatro últimos
-dígitos ficam no pagamento.
+# Apêndice D — Como tratei os webhooks
 
-### Métricas operacionais desejadas
+O evento é criado na mesma transação do estado final. O worker usa
+`FOR UPDATE SKIP LOCKED`, retry com backoff exponencial e jitter, e move o
+evento para `dead` depois de esgotar as tentativas.
 
-- pagamentos iniciados, aprovados, recusados e em `processing`;
-- idade e quantidade de pagamentos aguardando reconciliação;
-- latência, timeout e taxa de erro por provider;
-- conflitos e replays de idempotência;
-- outbox pendente, tentativas, entregas e eventos `dead`;
-- latência ponta a ponta entre pagamento e atualização do merchant;
+O contrato é:
+
+```text
+entrega at-least-once
++
+consumidor idempotente
+```
+
+Cada evento possui `event_id` e `version`. O merchant:
+
+- verifica HMAC-SHA256 sobre `timestamp.rawBody`;
+- rejeita timestamps fora da tolerância;
+- compara o MAC com `timingSafeEqual`;
+- deduplica por `event_id`;
+- só aplica versões maiores, impedindo regressão quando eventos chegam fora
+  de ordem.
+
+Os logs estruturados incluem IDs de pagamento, sessão e merchant, status e
+HTTP, mas não registram cartão, segredo ou Idempotency-Key.
+
+# Apêndice E — O que ficou de fora
+
+- frontend propositalmente simples;
+- E2E limitado ao fluxo feliz principal;
+- autenticação simplificada na demonstração;
+- endpoints internos e estatísticas do mock sem autenticação;
+- provider simulado;
+- workers no processo da API;
+- fila baseada no PostgreSQL, sem broker ou dead-letter queue externa;
+- observabilidade e métricas ainda limitadas;
+- ausência de multi-moeda real, parcelamento e antifraude;
+- ausência de PCI DSS, hosted fields e tokenização reais;
+- proxy same-origin inadequado como fronteira contra merchant malicioso;
+- sem rate limiting, tracing distribuído ou painel operacional.
+
+Esses cortes mantêm a entrega concentrada em consistência e falhas parciais.
+Nenhum dado completo de cartão é persistido; somente os quatro últimos
+dígitos ficam associados ao pagamento. Ainda assim, isso não torna a solução
+certificada ou adequada para processar cartões reais.
+
+Métricas que eu acompanharia em produção:
+
+- pagamentos iniciados, aprovados, recusados e presos em `processing`;
+- idade e volume de reconciliações;
+- latência, timeout e erro por provider;
+- conflitos e replays idempotentes;
+- outbox pendente, retries, entregas e eventos `dead`;
+- latência até atualização do merchant;
 - utilização e espera do pool PostgreSQL.
 
-As requisições já são registradas pelo Pino do Fastify. O desfecho de
-pagamento acrescenta um evento estruturado com `payment_id`, `session_id`,
-`merchant_id`, estado e HTTP status, sem cartão, segredo ou chave de
-idempotência.
+# Apêndice F — Comandos para reproduzir o projeto
 
-### Limitações conhecidas
+| Local | Scripts | Uso |
+|---|---|---|
+| raiz | `build`, `test`, `test:ui`, `test:e2e`, `audit:runtime` | gates oficiais |
+| raiz | `compose:up`, `compose:down` | ciclo da stack |
+| raiz | `stress`, `validate:cards`, `validate:embed` | provas HTTP e de concorrência |
+| `packages/api` | `build`, `test` | TypeScript e Vitest |
+| `packages/checkout-web` | `build`, `test`, `test:ui` | Vite, canal/SDK e estados React |
+| `packages/merchant-demo` | `start` | iniciado pelo Compose |
+| `packages/mock-acquirer` | `start` | iniciado pelo Compose |
 
-- frontend propositalmente simples e E2E limitado ao fluxo feliz principal;
-- autenticação simplificada nos endpoints de demonstração;
-- endpoints `/internal/jobs/*` e estatísticas do mock não possuem
-  autenticação porque são ferramentas de avaliação;
-- workers rodam no processo da API, sem isolamento operacional próprio;
-- filas usam PostgreSQL, sem broker ou dead-letter queue externa;
-- não há rate limiting, tracing distribuído ou painel de métricas;
-- o adquirente é um mock e não cobre todos os formatos de falha reais;
-- não há multi-moeda real, parcelamento ou antifraude;
-- o proxy same-origin não protege contra merchant deliberadamente malicioso;
-- não há hosted fields, tokenização ou domínio de pagamento isolado;
-- a solução demonstra invariantes, mas não é uma implementação certificada
-  para processar dados de cartão em produção.
+Não há scripts `dev` porque o workflow oficial é o Compose. A imagem executa
+`dist/server.js`; o checkout é estático dentro da API.
 
-Esses cortes mantêm o teste concentrado em consistência. Produção exigiria
-identidade/autorização, PCI DSS, gestão e rotação de segredos, tokenização,
-antifraude, observabilidade e isolamento operacional.
+Cartões disponíveis:
 
-## 10. Com mais tempo
-
-As próximas evoluções seriam guiadas por risco e volume, não por uma lista
-de tecnologias:
-
-1. hosted fields/tokenização e revisão PCI antes de aceitar cartões reais;
-2. autenticação dos endpoints internos, rate limiting e gestão de segredos;
-3. OpenTelemetry, métricas e alertas para pagamentos presos, provider e
-   outbox;
-4. circuit breaker, políticas configuráveis de timeout e testes de caos do
-   adquirente;
-5. processo de worker separado quando reconciliação e webhook precisarem de
-   escala ou deploy independentes;
-6. fila externa somente se throughput ou isolamento operacional superarem a
-   simplicidade do outbox PostgreSQL;
-7. políticas comerciais de retenção, particionamento/arquivamento, dashboard
-   de outbox e ferramentas de replay;
-8. browser matrix, acessibilidade, testes de caos e carga prolongada;
-9. telemetria do cleaner, rotação de chaves e segredo por merchant.
+| Cartão | Comportamento |
+|---|---|
+| `4242 4242 4242 4242` | aprovação em 200–500 ms |
+| `4000 0000 0000 0002` | recusa por `insufficient_funds` |
+| `4000 0000 0000 9995` | aprovação após aproximadamente 10 segundos |
+| `4000 0000 0000 0119` | aprovação interna, `500`, `202` e reconciliação |
